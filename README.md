@@ -4,9 +4,167 @@ Dictation for Hyprland on Linux. Press a hotkey, speak, and the text is typed in
 
 A small local model cleans up the transcript (filler words, self-corrections, punctuation), and a word bank fixes words the speech-to-text model gets wrong.
 
-You bring the models: any speech-to-text server with an OpenAI-style transcription API or whisper.cpp's `/inference`, and any chat completions server (llama.cpp, Ollama, LM Studio) for the cleanup.
+You bring the models: any speech-to-text server with an OpenAI-style transcription API or whisper.cpp's `/inference`, and any chat completions server (llama.cpp, Ollama, LM Studio) for the cleanup. The example config runs Cohere Transcribe 2.0 through CrispASR for English, NB-Whisper large for Norwegian, and OpenWhispr's 4B text-edit model through llama.cpp for the cleanup. On an RTX 4090 a sentence is typed about 0.3 s after recording stops.
 
-Not built yet.
+## Requirements
+
+- Hyprland and PipeWire (`pw-record`)
+- `wtype` and `wl-clipboard`
+- [Calx](https://calxlang.com) to build it
+- For the example config: an NVIDIA GPU with about 6 GB of free VRAM (8 GB with the Norwegian profile), `llama-cpp` and `ggml-cuda`, and about 6 GB of disk for the models
+- For the pill and the card: the Omarchy shell
+
+## Install
+
+Build it:
+
+```sh
+calx build --release src/mumle.calx -o ~/.local/bin/mumle
+```
+
+Get CrispASR and the models the example config uses (the CrispASR releases page has builds for other GPUs):
+
+```sh
+sudo pacman -S --needed llama-cpp ggml-cuda wtype wl-clipboard
+mkdir -p ~/.local/share/mumle/models
+cd ~/.local/share/mumle
+curl -L https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-linux-x86_64-cuda13.tar.gz | tar xz
+mv crispasr-linux-x86_64-cuda13 crispasr
+cd models
+curl -LO https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf
+curl -LO https://huggingface.co/OpenWhispr/openwhispr-text-edit-4b-GGUF/resolve/main/openwhispr-text-edit-4b-v1-Q4_K_M.gguf
+# Only for the Norwegian profile:
+curl -L -o nb-whisper-large-q5_0.bin https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model-q5_0.bin
+```
+
+Copy the config and the word bank, and check them:
+
+```sh
+mkdir -p ~/.config/mumle
+cp config.example.toml ~/.config/mumle/config.toml
+cp words.example.txt ~/.config/mumle/words.txt
+mumle check
+```
+
+Drop the `[profile.no.stt]` section if you don't want Norwegian; it starts a third server.
+
+Add the pill and the card to the Omarchy shell:
+
+```sh
+cp -r plugin ~/.config/omarchy/plugins/elliot.mumle
+omarchy plugin enable elliot.mumle
+```
+
+Make mumle Omarchy's dictation backend:
+
+```sh
+install -m755 omarchy/omarchy-dictation-mumle ~/.local/bin/
+omarchy-dictation-use mumle
+omarchy-restart-hyprctl
+```
+
+## Keys
+
+As Omarchy's dictation backend, mumle gets Omarchy's dictation keys:
+
+- Hold Right Alt to talk, and let go to type it. On layouts where Right Alt is AltGr, hold it alone for a moment first.
+- Alt + Space starts recording, and pressing it again types it.
+
+The first press starts the daemon, which starts the servers in the config. It records while the models load, so only that first dictation waits for them. `mumle quit` stops it all and frees the GPU.
+
+[omarchy/shortcuts.lua](omarchy/shortcuts.lua) adds Alt + Shift + Space for Norwegian. Copy it to `~/.config/mumle/shortcuts.lua`, and Omarchy loads it while mumle is the backend.
+
+Without Omarchy's dictation keys, bind the commands yourself, and start `mumle serve` at login.
+
+### Right Alt for dictation only
+
+The `mumle:ralt_dictation` XKB option makes Right Alt a dictation key and nothing else, and moves AltGr to Right Ctrl. Press Right Alt to start recording, and press it again to type it. Copy it to `~/.config/xkb` (add the rules to yours if you have some there):
+
+```sh
+mkdir -p ~/.config/xkb
+cp -r omarchy/xkb/rules omarchy/xkb/symbols ~/.config/xkb/
+```
+
+Add it to `kb_options` in `~/.config/hypr/input.lua`, after Omarchy's own option:
+
+```lua
+hl.config({ input = { kb_options = "omarchy:shift_caps_compose,mumle:ralt_dictation" } })
+```
+
+Then uncomment the last three lines of `~/.config/mumle/shortcuts.lua`, and run `hyprctl reload`.
+
+Let go of every key before the text arrives. Text typed while a modifier is still down can reach Hyprland as shortcuts.
+
+## Commands
+
+| Command | |
+|---|---|
+| `mumle serve` | Runs the daemon, which starts the servers in the config, records and types |
+| `mumle start [profile]` | Starts recording |
+| `mumle stop` | Stops recording and types what was said |
+| `mumle toggle [profile]` | Starts recording, or stops it and types |
+| `mumle cancel` | Throws away the recording or the dictation in progress |
+| `mumle last` | Prints the last dictation, with what was heard and how long each step took |
+| `mumle copy` | Copies the last dictation |
+| `mumle add-word WORD [HEARD]` | Adds a word to the word bank, or what it's heard as to one that's there |
+| `mumle file PATH [--profile NAME]` | Transcribes and cleans up a WAV file, and prints the result |
+| `mumle clean TEXT [--profile NAME]` | Runs the word bank and the cleanup on text, and prints the result |
+| `mumle status` | Prints the daemon's state |
+| `mumle watch` | Prints the daemon's events as JSON lines |
+| `mumle check` | Reads the config and prints what it found |
+| `mumle quit` | Stops the daemon and its servers |
+
+To run with another config file, put it before the command: `mumle --config PATH serve`.
+
+## Config
+
+[config.example.toml](config.example.toml) lists every key with its default. The ones you're most likely to change:
+
+- `mic`: the PipeWire source to record from. Empty uses the default.
+- `output`: `type` types with wtype. `paste` puts the text on the clipboard and presses Ctrl+V, or Ctrl+Shift+V in the `terminals`. `card` always shows the card.
+- `[stt]` and `[cleanup]`: the servers' URLs, and the `start` commands mumle runs when it starts. Leave `start` out to run a server yourself.
+
+### Profiles
+
+A profile is a `[profile.NAME]` section, picked with `mumle start NAME` or `mumle toggle NAME`. Its top-level keys fall back to the ones at the top of the file. Its own `[profile.NAME.stt]` or `[profile.NAME.cleanup]` replaces that section whole, so a Norwegian server doesn't pick up the English `language`.
+
+### Word bank
+
+`~/.config/mumle/words.txt` has one word per line, spelled the way it should be typed. After `=` come what the speech model writes instead, separated by commas:
+
+```
+Claude Code = cloud code, clod code
+Hyprland = hyper land
+llama.cpp
+```
+
+mumle swaps those before the cleanup model sees the text, and gives the cleanup model the whole list. With `send_words = true`, Whisper models get the list as their prompt too. `mumle last` shows what was heard, so you can see what to add.
+
+### Cleanup checks
+
+The cleanup model is told to fix the transcript and nothing else, at temperature 0. When its answer still can't be trusted, mumle types the transcript as heard (after the word bank) instead, and `mumle last` says why in `raw_because`. That happens when the answer:
+
+- was cut off, or is empty
+- is much longer or shorter than the transcript
+- starts with a preamble such as "Here is" or "Sure"
+- has the prompt's transcript tags in it
+- changes a number, unless the speaker corrected themselves
+- has a word from the word bank that wasn't said, or anything close to it
+- didn't come within `cleanup.timeout_ms`
+
+### Other models
+
+For speech to text, any server with `/v1/audio/transcriptions` works with `api = "openai"`, and whisper.cpp's server with `api = "whisper-cpp"` and its `/inference` URL. For the cleanup, any chat completions endpoint works: llama.cpp, Ollama, LM Studio, or a hosted API with `api_key`. Set `model` for servers that serve several.
+
+mumle waits for each server it starts until `health` answers 200, by default `/health` on the server's host and port. Ollama has no `/health`, so give it `health = "http://127.0.0.1:11434/"`.
+
+`cleanup.options` is added to the request as it is. The default is for llama.cpp; set `options = {}` for servers that reject unknown fields.
+
+## Files
+
+- `~/.local/state/mumle/history.jsonl`: every dictation, with what was heard. Set `history = false` to keep none.
+- `~/.local/state/mumle/server-N.log`: each server's output, from the last time the daemon started.
+- `~/.local/state/mumle/daemon.log`: the daemon's output, when the Omarchy key started it.
 
 ## License
 
