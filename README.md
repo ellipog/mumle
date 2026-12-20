@@ -70,7 +70,7 @@ As Omarchy's dictation backend, mumle gets Omarchy's dictation keys:
 - Hold Right Alt to talk, and let go to type it. On layouts where Right Alt is AltGr, hold it alone for a moment first.
 - Alt + Space starts recording, and pressing it again types it.
 
-The first press starts the daemon, which starts the servers in the config. It records while the models load, so only that first dictation waits for them. `mumle quit` stops it all and frees the GPU.
+The first press starts the daemon. Each dictation starts the servers its profile uses, and they load while it records: on an RTX 4090 both models are ready within a second. A server no dictation has used for `idle_minutes` (3 by default) stops, to free the GPU. `idle_minutes = 0` keeps them running from the start. `mumle quit` stops it all.
 
 [omarchy/shortcuts.lua](omarchy/shortcuts.lua) adds Alt + Shift + Space for Norwegian. Copy it to `~/.config/mumle/shortcuts.lua`, and Omarchy loads it while mumle is the backend.
 
@@ -111,7 +111,7 @@ Windows that fcitx5 doesn't know get the text either way.
 
 | Command | |
 |---|---|
-| `mumle serve` | Runs the daemon, which starts the servers in the config, records and types |
+| `mumle serve` | Runs the daemon, which records, runs the servers in the config while they are needed, and types |
 | `mumle start [profile]` | Starts recording |
 | `mumle stop` | Stops recording and types what was said |
 | `mumle toggle [profile]` | Starts recording, or stops it and types |
@@ -163,7 +163,7 @@ The cleanup model is told to fix the transcript and nothing else, at temperature
 - has the prompt's transcript tags in it
 - changes a number, unless the speaker corrected themselves
 - has a word from the word bank that wasn't said, or anything close to it
-- didn't come within `cleanup.timeout_ms`
+- didn't come within `cleanup.timeout_ms`, plus `timeout_ms_per_char` for each character heard
 
 ### Other models
 

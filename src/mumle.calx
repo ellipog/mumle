@@ -296,6 +296,7 @@ fn main() {
                     println("words: {c.words} ({words.load(c.words).len()} words)")
                     println("mic: {if c.mic.is_empty() { String("the default source") } else { c.mic.copy() }}")
                     println("send key: {if c.send_key.is_empty() { String("none") } else { c.send_key.copy() }}")
+                    println("idle: {if c.idle_minutes <= 0 { String("servers keep running") } else { "servers stop after {c.idle_minutes} min unused" }}")
                     println("paste anywhere: {c.paste_anywhere.join(", ")}")
                     for p in c.profiles {
                         println("profile {p.name}: {p.stt.api} {p.stt.url}, cleanup {if p.cleanup.enabled { p.cleanup.url.copy() } else { String("off") }}, output {p.output}")

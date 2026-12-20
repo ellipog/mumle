@@ -31,8 +31,9 @@ pub struct Cleanup {
     pub examples: bool
     /// Extra fields for each request.
     pub options: LinkedMap<String, Json>
-    /// Past this, the raw transcript is typed.
+    /// Past this plus `timeout_ms_per_char` for each character heard, the raw transcript is typed.
     pub timeout_ms: u32
+    pub timeout_ms_per_char: u32
 }
 
 /// A hotkey's settings: the `default` profile, or one of `[profile.NAME]` over it.
@@ -62,6 +63,8 @@ pub struct Config {
     pub terminals: List<String>
     /// Window classes that take a paste with no text field focused, into their message box.
     pub paste_anywhere: List<String>
+    /// Minutes a server can go unused before it stops, to free the GPU. 0 keeps them running.
+    pub idle_minutes: i64
     /// The key that stops a dictation and presses itself after the text, or empty for none.
     pub send_key: String
     pub profiles: List<Profile>
@@ -271,6 +274,7 @@ fn profile_of(doc: Toml, p: String) -> Profile ! Error {
         examples: try flag(doc, p, "cleanup", "examples", true),
         options: try options(doc, p),
         timeout_ms: u32.wrap((try number(doc, p, "cleanup", "timeout_ms", 1500)).min(3600000)),
+        timeout_ms_per_char: u32.wrap((try number(doc, p, "cleanup", "timeout_ms_per_char", 10)).min(60000)),
     }
     return Profile { name: name, output: output, stt: stt, cleanup: cleanup }
 }
@@ -346,6 +350,7 @@ pub fn from_text(text: String, path: String) -> Config ! Error {
         words: expand(try text_at(doc, "", "", "words", "{config_dir()}/words.txt")),
         terminals: try texts(doc, "terminals", default_terminals()),
         paste_anywhere: try texts(doc, "paste_anywhere", ["com.t3tools.T3Code"]),
+        idle_minutes: try number(doc, "", "", "idle_minutes", 3),
         send_key: send_key,
         profiles: profiles,
         servers: servers,
@@ -423,6 +428,16 @@ fn profiles_override_the_top_level() ! Error {
     assert(c.servers[0].uses == ["default.stt"])
     assert(c.servers[1].uses == ["default.cleanup", "no.cleanup"])
     assert(c.servers[2].uses == ["no.stt"])
+}
+
+@test
+fn reads_idle_minutes_and_cleanup_time() {
+    let c = from_text("", "x.toml")!
+    assert(c.idle_minutes == 3)
+    assert(c.profiles[0].cleanup.timeout_ms_per_char == 10)
+    let d = from_text("idle_minutes = 0\n[cleanup]\ntimeout_ms_per_char = 20\n", "x.toml")!
+    assert(d.idle_minutes == 0)
+    assert(d.profiles[0].cleanup.timeout_ms_per_char == 20)
 }
 
 @test

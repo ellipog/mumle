@@ -7,6 +7,9 @@
 mic = ""
 # A recording stops by itself after this many seconds.
 max_seconds = 300
+# Each dictation starts the servers it needs, which load while it records. A server unused for
+# this many minutes stops, to free the GPU. 0 starts them all at once and keeps them running.
+idle_minutes = 3
 # Keep each dictation in ~/.local/state/mumle/history.jsonl.
 history = true
 words = "~/.config/mumle/words.txt"
@@ -48,8 +51,10 @@ api_key = ""
 prompt = ""
 # Put the built-in worked examples before the transcript.
 examples = true
-# When the model takes longer than this, the transcript is typed as heard.
+# The model gets timeout_ms, plus timeout_ms_per_char for each character heard, before the
+# transcript is typed as heard. It takes about 2 ms a character on an RTX 4090.
 timeout_ms = 1500
+timeout_ms_per_char = 10
 # Added to the request body as they are.
 options = { top_k = 1, cache_prompt = true, chat_template_kwargs = { enable_thinking = false } }
 start = "llama-server -m ~/.local/share/mumle/models/openwhispr-text-edit-4b-v1-Q4_K_M.gguf --host 127.0.0.1 --port 8090 -ngl 999 -c 8192 -np 1 --jinja --no-webui --reasoning off -fa on"

@@ -2,7 +2,7 @@ import std.fs.{append_text, make_dir_all, read, read_text, write_text}
 import std.http.{Header, Request, get, post}
 import std.json.{Json, parse}
 import std.net.{Conn, Event, Net, NetError, Waker}
-import std.process.{Child, Command, Stdio, current_exe}
+import std.process.{Child, Command, Status, Stdio, current_exe}
 import std.signal.{handle}
 import std.time.{Instant}
 import std.wave.{Wave}
@@ -30,7 +30,10 @@ struct Running {
     /// What it serves, as `PROFILE.SECTION`.
     uses: List<String>
     log: String
-    child: Child
+    /// None while it's stopped for being unused.
+    child: Child?
+    /// When a dictation last needed it.
+    used: Instant
     /// Whether it's been ready since it last started.
     ready: bool
     /// Whether it's been said that it's slow to be ready.
@@ -60,6 +63,8 @@ struct Job {
     stt_ms: f64
     cleanup_ms: f64
     sent: Instant
+    /// The text a `clean` command gave, to clean up in place of a recording.
+    given: String?
     /// Whether to press the send key after typing the text.
     send: bool
 }
@@ -162,7 +167,7 @@ impl Daemon {
         if let j = self.job {
             pairs.push((String("profile"), js(j.profile.name)))
         }
-        let ready = self.servers.all(|s| s.ready)
+        let ready = self.ready()
         pairs.push((String("ready"), Json.Bool(ready)))
         return obj(pairs)
     }
@@ -229,16 +234,89 @@ impl Daemon {
 
     // Servers.
 
+    /// Sets up the servers in the config. With `idle_minutes` they start when a dictation needs
+    /// them, which they're quick enough for while it records; with 0 they start now and keep
+    /// running.
     fn start_servers(mut self) ! Error {
         let dir = state_dir()
         try make_dir_all(dir)
         for (i, s) in self.cfg.servers.enumerate() {
             let log = "{dir}/server-{i + 1}.log"
-            // A new log each run; a server restarted within the run adds to it.
+            // A new log each run; a server started again within the run adds to it.
             try write_text(log, "")
-            let child = try spawn_server(s.start, log, self.waker)
-            println("mumle: started {s.start}")
-            self.servers.push(Running { start: s.start.copy(), health: s.health.copy(), uses: s.uses.copy(), log: log, child: child, ready: false, warned: false, began: now(), checking: none, checked: now() })
+            self.servers.push(Running { start: s.start.copy(), health: s.health.copy(), uses: s.uses.copy(), log: log, child: none, used: now(), ready: false, warned: false, began: now(), checking: none, checked: now() })
+        }
+        if self.cfg.idle_minutes == 0 {
+            for i in 0usize..self.servers.len() {
+                try self.run_server(i)
+            }
+        }
+    }
+
+    fn run_server(mut self, i: usize) ! Error {
+        let child = try spawn_server(self.servers[i].start, self.servers[i].log, self.waker)
+        println("mumle: started {self.servers[i].start}")
+        self.servers[i].child = some(child)
+        self.servers[i].ready = false
+        self.servers[i].warned = false
+        self.servers[i].began = now()
+        self.servers[i].checking = none
+        self.servers[i].used = now()
+    }
+
+    /// Starts the servers the profile uses for these sections that aren't running. False when one
+    /// can't start.
+    fn wake_servers(mut self, profile: String, sections: List<String>) -> bool {
+        for i in 0usize..self.servers.len() {
+            if not serves(self.servers[i], profile, sections) {
+                continue
+            }
+            self.servers[i].used = now()
+            if self.servers[i].child != none {
+                continue
+            }
+            match self.run_server(i) {
+                ok => {},
+                err(e) => {
+                    self.error("{e}")
+                    return false
+                },
+            }
+        }
+        return true
+    }
+
+    /// Stops the servers that no dictation has needed for `idle_minutes`, to free the GPU.
+    fn rest_servers(mut self) {
+        if self.cfg.idle_minutes <= 0 {
+            return
+        }
+        let idle = f64.nearest(self.cfg.idle_minutes) * 60.0
+        var profile = String()
+        if let j = self.job {
+            profile = j.profile.name.copy()
+        }
+        for i in 0usize..self.servers.len() {
+            if self.servers[i].child == none {
+                continue
+            }
+            if not profile.is_empty() and serves(self.servers[i], profile, ["stt", "cleanup"]) {
+                self.servers[i].used = now()
+                continue
+            }
+            if now().secs_since(self.servers[i].used) < idle {
+                continue
+            }
+            if let child = self.servers[i].child {
+                child.stop()
+                if child.wait_timeout(5000) == none {
+                    child.kill_tree()
+                }
+            }
+            self.servers[i].child = none
+            self.servers[i].ready = false
+            self.servers[i].checking = none
+            println("mumle: stopped {self.servers[i].start}, unused for {self.cfg.idle_minutes} min")
         }
     }
 
@@ -246,7 +324,13 @@ impl Daemon {
     /// it was ready. One that ends before it's ready would only end again, so mumle stops.
     fn tend_servers(mut self) {
         for i in 0usize..self.servers.len() {
-            if let st = self.servers[i].child.try_wait() {
+            var ended: Status? = none
+            if let child = self.servers[i].child {
+                ended = child.try_wait()
+            } else {
+                continue
+            }
+            if let st = ended {
                 let ran = now().secs_since(self.servers[i].began)
                 let start = self.servers[i].start.copy()
                 let log = self.servers[i].log.copy()
@@ -258,7 +342,7 @@ impl Daemon {
                 self.error("the server `{start}` ended ({st}); starting it again")
                 match spawn_server(start, log, self.waker) {
                     ok(c) => {
-                        self.servers[i].child = c
+                        self.servers[i].child = some(c)
                         self.servers[i].ready = false
                         self.servers[i].warned = false
                         self.servers[i].began = now()
@@ -310,8 +394,9 @@ impl Daemon {
         }
     }
 
+    /// Whether the running servers are ready. Stopped ones start when they're needed.
     fn ready(self) -> bool {
-        return self.servers.all(|s| s.ready)
+        return self.servers.all(|s| s.ready or s.child == none)
     }
 
     /// Whether the servers the profile uses for these sections are ready.
@@ -321,11 +406,15 @@ impl Daemon {
 
     fn stop_servers(self) {
         for s in self.servers {
-            s.child.stop()
+            if let child = s.child {
+                child.stop()
+            }
         }
         for s in self.servers {
-            if s.child.wait_timeout(5000) == none {
-                s.child.kill_tree()
+            if let child = s.child {
+                if child.wait_timeout(5000) == none {
+                    child.kill_tree()
+                }
             }
         }
     }
@@ -351,6 +440,11 @@ impl Daemon {
                 return
             },
         }
+        // They load while it records.
+        if not self.wake_servers(profile.name, ["stt", "cleanup"]) {
+            self.refuse_start(c, "can't start the servers for {profile.name}")
+            return
+        }
         var args: List<String> = ["--raw", "--rate", "{RATE}", "--channels", "1", "--format", "s16", "--latency", "20ms"]
         if not self.cfg.mic.is_empty() {
             args.push("--target")
@@ -372,7 +466,7 @@ impl Daemon {
         self.level_top = 0.0
         self.rec_started = now()
         self.stop_at = none
-        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
+        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: none, send: false })
         self.set_phase("recording")
         self.send(c, self.state_json())
         self.bind_send()
@@ -488,7 +582,12 @@ impl Daemon {
         let job = self.job.copy() else {
             return
         }
-        if not self.ready_for(job.profile.name, ["stt", "cleanup"]) {
+        let sections: List<String> = if job.given == none { ["stt", "cleanup"] } else { ["cleanup"] }
+        if not self.ready_for(job.profile.name, sections) {
+            if not self.wake_servers(job.profile.name, sections) {
+                self.fail_job("can't start the servers for {job.profile.name}")
+                return
+            }
             if self.phase != "loading" {
                 self.loading_since = now()
                 self.set_phase("loading")
@@ -496,6 +595,10 @@ impl Daemon {
             return
         }
         self.entries = words.load(self.cfg.words)
+        if let text = job.given {
+            self.clean_up(text)
+            return
+        }
         let r = stt.send(job.profile.stt, self.audio, words.for_stt(self.entries))
         r.wake_on(self.waker)
         self.request = some(r)
@@ -635,7 +738,8 @@ impl Daemon {
         if not job.profile.cleanup.api_key.is_empty() {
             headers.push(Header { name: "Authorization", value: "Bearer {job.profile.cleanup.api_key}" })
         }
-        let next = post(job.profile.cleanup.url.copy(), headers, body.to_bytes(), job.profile.cleanup.timeout_ms, 1 << 20)
+        let wait_ms = cleanup.timeout_ms(job.profile.cleanup.timeout_ms, job.profile.cleanup.timeout_ms_per_char, job.raw)
+        let next = post(job.profile.cleanup.url.copy(), headers, body.to_bytes(), wait_ms, 1 << 20)
         next.wake_on(self.waker)
         self.request = some(next)
         job.sent = now()
@@ -836,13 +940,8 @@ impl Daemon {
     /// Runs the word bank and cleanup on typed text, as if the STT had heard it.
     fn clean_text(mut self, text: String, profile_name: String, c: Conn) {
         let profile = self.profile_for(profile_name, c) else return
-        if not self.ready_for(profile.name, ["cleanup"]) {
-            self.refuse(c, "the servers are still loading")
-            return
-        }
-        self.entries = words.load(self.cfg.words)
-        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
-        self.clean_up(text)
+        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: some(text.copy()), send: false })
+        self.transcribe()
     }
 
     fn transcribe_file(mut self, path: String, profile_name: String, c: Conn) {
@@ -863,7 +962,7 @@ impl Daemon {
                 return
             },
         }
-        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
+        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: none, send: false })
         self.audio = bytes
         self.transcribe()
     }
@@ -1046,6 +1145,7 @@ pub fn serve(cfg: own Config) ! Error {
             break
         }
         d.tend_servers()
+        d.rest_servers()
         d.tend_recording()
         d.tend_request()
         d.reap()

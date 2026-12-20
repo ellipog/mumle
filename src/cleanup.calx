@@ -67,6 +67,13 @@ pub fn request(prompt: String, words: String, examples: List<(String, String)>, 
     return "{Json.Object(body)}"
 }
 
+/// How long the model gets for `text`: the model's time grows with what it writes back, which is
+/// about as long as the text.
+pub fn timeout_ms(base_ms: u32, per_char_ms: u32, text: String) -> u32 {
+    let total = u64(base_ms) + u64(per_char_ms) * u64(text.len())
+    return u32.wrap(total.min(3600000))
+}
+
 /// The text and the finish reason in a chat completions response.
 pub fn response(body: String) -> (String, String) ! Error {
     let tree = try parse(body)
@@ -216,6 +223,15 @@ fn finds_swapped_in_words() {
     assert(swapped_in("the llama cpp server runs in cuber netties", "The llama.cpp server runs in Kubernetes.", terms) == none)
     assert(swapped_in("i wrote it in calks", "I wrote it in Calx.", terms) == none)
     assert(swapped_in("the cloud is dark today", "The cloud is dark today.", terms) == none)
+}
+
+@test
+fn gives_longer_text_longer() {
+    assert(timeout_ms(1500, 10, "") == 1500)
+    // The 129-second dictation that once ran out of time: 1268 characters.
+    assert(timeout_ms(1500, 10, "a".repeat(1268)) == 14180)
+    assert(timeout_ms(1500, 0, "a".repeat(1268)) == 1500)
+    assert(timeout_ms(3600000, 60000, "a".repeat(1000)) == 3600000)
 }
 
 @test
