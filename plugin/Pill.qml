@@ -3,29 +3,87 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// The input level while recording, a sweep while the models work, or a short line of text.
+// A waveform of the input level while recording, frozen with a shimmer running across it while
+// the models work, or a short line of text.
 BorderSurface {
   id: pill
 
   property bool recording: false
   property bool working: false
-  property real level: 0
+  // The input levels so far, 0 to 1, oldest first. A new one comes about every 50 ms.
+  property var levels: []
   property string message: ""
   property bool alert: false
-  // Whether the sweep may run: only while the pill is on screen.
+  // Whether animations may run: only while the pill is on screen.
   property bool animate: true
+  // Where the shimmer is across the waveform, from 0 to 1, or -1 for none.
+  property real sweep: -1
+  // How far the bars still have to slide left since the newest level came in.
+  property real shift: 0
 
   readonly property int pad: Style.space(14)
   readonly property int gap: Style.space(12)
-  readonly property int barWidth: Style.space(120)
+  readonly property int waveWidth: Style.space(320)
+  readonly property int waveHeight: Style.space(28)
+  readonly property int barWidth: Math.max(2, Style.space(3))
+  readonly property int step: barWidth + Math.max(2, Style.space(3))
+  // One more than fits, so the newest can slide in from the right.
+  readonly property int bars: Math.floor(waveWidth / step) + 1
   readonly property int maxTextWidth: Style.space(420)
-  readonly property bool showsBar: recording || working
+  readonly property bool showsWave: recording || working
 
   implicitWidth: borderLeft + pad + row.implicitWidth + pad + borderRight
-  implicitHeight: borderTop + pad + Style.font.display + pad + borderBottom
+  implicitHeight: borderTop + pad + Math.max(waveHeight, Style.font.display) + pad + borderBottom
   color: Util.alpha(Commons.Color.background, 0.97)
   borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
   radius: Style.cornerRadius
+
+  // The daemon sends the square root of the loudness, which flattens speech into a wall; the
+  // waveform draws the loudness itself, scaled to the loudest so far so any mic fills it.
+  readonly property real loudest: {
+    var top = 0.3
+    for (var i = 0; i < pill.levels.length; i++) {
+      var v = Number(pill.levels[i]) || 0
+      top = Math.max(top, v * v)
+    }
+    return top
+  }
+
+  // Bar `i`'s height, from 0 to 1; bar 0 is the oldest.
+  function levelAt(i) {
+    var n = pill.levels.length - pill.bars + i
+    if (n < 0) return 0
+    var v = Number(pill.levels[n]) || 0
+    return Math.max(0, Math.min(1, (v * v / pill.loudest - 0.05) / 0.95))
+  }
+
+  onLevelsChanged: {
+    if (!pill.recording || !pill.animate) {
+      pill.shift = 0
+      return
+    }
+    pill.shift = pill.step
+    sliding.restart()
+  }
+
+  NumberAnimation {
+    id: sliding
+    target: pill
+    property: "shift"
+    to: 0
+    // As long as a level lasts, so the bars move without stopping. Constant motion, so linear.
+    duration: Style.duration(50)
+  }
+
+  NumberAnimation on sweep {
+    id: sweeping
+    running: pill.working && pill.animate && Style.duration(1200) > 0
+    from: -0.2
+    to: 1.2
+    duration: Style.duration(1200)
+    loops: Animation.Infinite
+    onRunningChanged: if (!running) pill.sweep = -1
+  }
 
   Row {
     id: row
@@ -36,59 +94,49 @@ BorderSurface {
 
     Text {
       textFormat: Text.PlainText
+      visible: pill.alert && !pill.showsWave
       anchors.verticalCenter: parent.verticalCenter
-      // md-alert_circle_outline, md-microphone
-      text: pill.alert && !pill.showsBar ? "\u{F05D6}" : "\u{F036C}"
+      // md-alert_circle_outline
+      text: "\u{F05D6}"
       font.family: Style.font.family
       font.pixelSize: Style.font.display
-      color: pill.alert && !pill.showsBar
-        ? Commons.Color.urgent
-        : (pill.recording ? Commons.Color.accent : Commons.Color.popups.text)
+      color: Commons.Color.urgent
     }
 
-    Rectangle {
-      id: track
-      visible: pill.showsBar
-      width: pill.barWidth
-      height: Math.max(Style.space(6), Style.spacing.sm)
+    Item {
+      id: wave
+      visible: pill.showsWave
+      width: pill.waveWidth
+      height: pill.waveHeight
       anchors.verticalCenter: parent.verticalCenter
-      color: Util.alpha(Commons.Color.popups.text, 0.25)
       clip: true
+      // The newest level is on the right in every language, like time on a chart.
+      LayoutMirroring.enabled: false
+      LayoutMirroring.childrenInherit: true
 
-      Rectangle {
-        visible: pill.recording
-        // Anchored so a right-to-left layout fills from the right.
-        anchors.left: parent.left
-        height: parent.height
-        width: parent.width * Math.max(0, Math.min(1, pill.level))
-        color: Commons.Color.accent
-        Behavior on width { NumberAnimation { duration: Style.duration(60); easing.type: Easing.OutCubic } }
-      }
+      Repeater {
+        model: pill.bars
 
-      Rectangle {
-        id: sweep
-        visible: pill.working
-        // With animations off it fills the track and stays put.
-        width: sweeping.running ? parent.width * 0.3 : parent.width
-        height: parent.height
-        color: Commons.Color.accent
+        Rectangle {
+          required property int index
+          readonly property real v: pill.levelAt(index)
+          // Near 1 where the shimmer is.
+          readonly property real lit: pill.sweep < 0 ? 0 : Math.max(0, 1 - Math.abs(index / (pill.bars - 1) - pill.sweep) / 0.12)
 
-        NumberAnimation on x {
-          id: sweeping
-          // Constant motion, so linear.
-          running: pill.working && pill.animate && Style.duration(900) > 0
-          from: -sweep.width
-          to: track.width
-          duration: Style.duration(900)
-          loops: Animation.Infinite
-          onRunningChanged: if (!running) sweep.x = 0
+          x: wave.width - pill.barWidth - (pill.bars - 1 - index) * pill.step + pill.shift
+          width: pill.barWidth
+          height: Math.max(pill.barWidth, Math.round(v * wave.height))
+          anchors.verticalCenter: parent.verticalCenter
+          radius: width / 2
+          color: Commons.Color.accent
+          opacity: pill.working ? (pill.sweep < 0 ? 0.6 : 0.3 + 0.7 * lit) : 0.35 + 0.65 * v
         }
       }
     }
 
     Text {
       textFormat: Text.PlainText
-      visible: pill.message !== "" && !pill.showsBar
+      visible: pill.message !== "" && !pill.showsWave
       width: Math.min(Math.ceil(metrics.advanceWidth), pill.maxTextWidth)
       anchors.verticalCenter: parent.verticalCenter
       text: pill.message
