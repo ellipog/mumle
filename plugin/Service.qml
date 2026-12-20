@@ -17,8 +17,9 @@ Item {
 
   // offline, idle, recording, loading, transcribing or cleaning.
   property string phase: "offline"
-  // This recording's input levels, oldest first, for the waveform.
+  // This recording's latest input levels, oldest first, and how many have come, for the waveform.
   property var levels: []
+  property int received: 0
   // After a dictation the pill can show a short line for a moment: "nothing" when nothing was
   // heard, "error" with the daemon's message.
   property string noticeKind: ""
@@ -46,6 +47,7 @@ Item {
       root.phase = String(e.state || "").slice(0, 20)
       if (root.recording) {
         root.levels = []
+        root.received = 0
         root.noticeKind = ""
         root.cardOpen = false
       }
@@ -55,6 +57,7 @@ Item {
       var kept = root.levels.slice(-199)
       kept.push(isFinite(v) ? Math.max(0, Math.min(1, v)) : 0)
       root.levels = kept
+      root.received++
     } else if (e.event === "result") {
       if (e.output === "card" && typeof e.text === "string" && e.text !== "") {
         root.cardText = e.text.slice(0, 20000)
@@ -128,6 +131,7 @@ Item {
       recording: root.recording
       working: root.working
       levels: root.levels
+      received: root.received
       message: root.pillMessage
       alert: root.noticeKind === "error"
       animate: pillWindow.visible

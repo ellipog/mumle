@@ -10,16 +10,19 @@ BorderSurface {
 
   property bool recording: false
   property bool working: false
-  // The input levels so far, 0 to 1, oldest first. A new one comes about every 50 ms.
+  // The latest input levels, 0 to 1, oldest first, and how many have come since recording
+  // started. A new one comes about every 50 ms.
   property var levels: []
+  property int received: 0
   property string message: ""
   property bool alert: false
   // Whether animations may run: only while the pill is on screen.
   property bool animate: true
   // Where the shimmer is across the waveform, from 0 to 1, or -1 for none.
   property real sweep: -1
-  // How far the bars still have to slide left since the newest level came in.
-  property real shift: 0
+  // Which level, counted from the first, is at the right edge. It moves every frame and keeps a
+  // little behind the newest, so levels that come unevenly still scroll evenly.
+  property real head: -1
 
   readonly property int pad: Style.space(14)
   readonly property int gap: Style.space(12)
@@ -27,10 +30,25 @@ BorderSurface {
   readonly property int waveHeight: Style.space(28)
   readonly property int barWidth: Math.max(2, Style.space(3))
   readonly property int step: barWidth + Math.max(2, Style.space(3))
-  // One more than fits, so the newest can slide in from the right.
-  readonly property int bars: Math.floor(waveWidth / step) + 1
+  // Enough to fill the width, and one more sliding in from the right.
+  readonly property int bars: Math.floor(waveWidth / step) + 2
+  readonly property int newestWhole: Math.floor(head)
+  readonly property bool scrolls: Style.duration(50) > 0
   readonly property int maxTextWidth: Style.space(420)
   readonly property bool showsWave: recording || working
+
+  // The room's noise (a low level most of the time) and the loudest of the last few seconds, so
+  // speech fills the waveform near the mic or across the room.
+  readonly property var range: {
+    var heard = []
+    for (var i = 0; i < pill.levels.length; i++) if (pill.levels[i] > 0) heard.push(pill.levels[i])
+    if (heard.length === 0) return { floor: 0, span: 1 }
+    var sorted = heard.slice().sort(function(a, b) { return a - b })
+    var floor = sorted[Math.floor(sorted.length * 0.2)]
+    var top = 0
+    for (var j = Math.max(0, heard.length - 100); j < heard.length; j++) top = Math.max(top, heard[j])
+    return { floor: floor, span: Math.max(0.15, top - floor) }
+  }
 
   implicitWidth: borderLeft + pad + row.implicitWidth + pad + borderRight
   implicitHeight: borderTop + pad + Math.max(waveHeight, Style.font.display) + pad + borderBottom
@@ -38,41 +56,52 @@ BorderSurface {
   borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
   radius: Style.cornerRadius
 
-  // The daemon sends the square root of the loudness, which flattens speech into a wall; the
-  // waveform draws the loudness itself, scaled to the loudest so far so any mic fills it.
-  readonly property real loudest: {
-    var top = 0.3
-    for (var i = 0; i < pill.levels.length; i++) {
-      var v = Number(pill.levels[i]) || 0
-      top = Math.max(top, v * v)
-    }
-    return top
-  }
-
-  // Bar `i`'s height, from 0 to 1; bar 0 is the oldest.
-  function levelAt(i) {
-    var n = pill.levels.length - pill.bars + i
+  // Level `k`'s height, from 0 to 1, or -1 when it hasn't come yet.
+  function heightOf(k) {
+    if (k >= pill.received) return -1
+    var n = k - (pill.received - pill.levels.length)
     if (n < 0) return 0
-    var v = Number(pill.levels[n]) || 0
-    return Math.max(0, Math.min(1, (v * v / pill.loudest - 0.05) / 0.95))
+    var h = (pill.levels[n] - pill.range.floor - 0.03) / pill.range.span
+    return Math.pow(Math.max(0, Math.min(1, h)), 0.75)
   }
 
-  onLevelsChanged: {
-    if (!pill.recording || !pill.animate) {
-      pill.shift = 0
+  // When the newest level came, by Date.now(), and the time between levels, averaged.
+  property real arrivedAt: 0
+  property real interval: 50
+
+  function advance(dt) {
+    var newest = pill.received - 1
+    if (newest < 0) return
+    // While recording it stays two levels behind; afterwards it catches up.
+    var lag = pill.recording ? 2 : 0
+    if (pill.head < 0 || newest - pill.head > 8) {
+      pill.head = Math.max(0, newest - lag)
       return
     }
-    pill.shift = pill.step
-    sliding.restart()
+    // It runs at the pace levels come, nudged toward where it should be. Where the newest level
+    // has got to counts the time since it came, so the nudge doesn't jump with each arrival.
+    var since = pill.recording ? Math.min(1.5, (Date.now() - pill.arrivedAt) / pill.interval) : 0
+    var behind = newest + since - lag - pill.head
+    var speed = 1000 / pill.interval * (1 + Math.max(-0.5, Math.min(0.5, 0.5 * behind)))
+    pill.head = Math.min(newest, pill.head + speed * dt)
   }
 
-  NumberAnimation {
-    id: sliding
-    target: pill
-    property: "shift"
-    to: 0
-    // As long as a level lasts, so the bars move without stopping. Constant motion, so linear.
-    duration: Style.duration(50)
+  onReceivedChanged: {
+    var t = Date.now()
+    if (pill.received === 0) {
+      pill.head = -1
+      pill.interval = 50
+    } else {
+      if (pill.received > 1) pill.interval = Math.max(20, Math.min(150, pill.interval * 0.9 + (t - pill.arrivedAt) * 0.1))
+      if (!pill.scrolls) pill.head = pill.received - 1
+    }
+    pill.arrivedAt = t
+  }
+
+  // Constant motion, so linear: the same distance each frame.
+  FrameAnimation {
+    running: pill.animate && pill.scrolls && pill.received > 0 && (pill.recording || pill.head < pill.received - 1)
+    onTriggered: pill.advance(Math.min(frameTime, 0.1))
   }
 
   NumberAnimation on sweep {
@@ -114,22 +143,31 @@ BorderSurface {
       LayoutMirroring.enabled: false
       LayoutMirroring.childrenInherit: true
 
-      Repeater {
-        model: pill.bars
+      // Only this moves each frame; the bars in it change when a level scrolls past whole.
+      Item {
+        id: strip
+        width: wave.width
+        height: wave.height
+        x: -(pill.head - pill.newestWhole) * pill.step
 
-        Rectangle {
-          required property int index
-          readonly property real v: pill.levelAt(index)
-          // Near 1 where the shimmer is.
-          readonly property real lit: pill.sweep < 0 ? 0 : Math.max(0, 1 - Math.abs(index / (pill.bars - 1) - pill.sweep) / 0.12)
+        Repeater {
+          model: pill.bars
 
-          x: wave.width - pill.barWidth - (pill.bars - 1 - index) * pill.step + pill.shift
-          width: pill.barWidth
-          height: Math.max(pill.barWidth, Math.round(v * wave.height))
-          anchors.verticalCenter: parent.verticalCenter
-          radius: width / 2
-          color: Commons.Color.accent
-          opacity: pill.working ? (pill.sweep < 0 ? 0.6 : 0.3 + 0.7 * lit) : 0.35 + 0.65 * v
+          Rectangle {
+            required property int index
+            readonly property real h: pill.heightOf(pill.newestWhole - (pill.bars - 2) + index)
+            // Near 1 where the shimmer is.
+            readonly property real lit: pill.sweep < 0 ? 0 : Math.max(0, 1 - Math.abs(index / (pill.bars - 1) - pill.sweep) / 0.12)
+
+            visible: h >= 0
+            x: wave.width - pill.barWidth - (pill.bars - 2 - index) * pill.step
+            width: pill.barWidth
+            height: Math.max(pill.barWidth, Math.round(h * wave.height))
+            anchors.verticalCenter: parent.verticalCenter
+            radius: width / 2
+            color: Commons.Color.accent
+            opacity: pill.working ? (pill.sweep < 0 ? 0.6 : 0.3 + 0.7 * lit) : 0.35 + 0.65 * h
+          }
         }
       }
     }
