@@ -1,0 +1,20 @@
+// mumle's XKB option. libxkbcommon reads ~/.config/xkb first; Omarchy's rules in /etc/xkb
+// supply the rest, and include the system's. Like lv3:ralt_alt, it's applied to every layout's
+// group, since a layout such as no puts AltGr on Right Alt in its own group.
+
+! include %E/evdev
+
+! layout option = symbols
+  * mumle:ralt_dictation = +mumle(ralt_dictation)
+
+! layout[1] option = symbols
+  * mumle:ralt_dictation = +mumle(ralt_dictation):1
+
+! layout[2] option = symbols
+  * mumle:ralt_dictation = +mumle(ralt_dictation):2
+
+! layout[3] option = symbols
+  * mumle:ralt_dictation = +mumle(ralt_dictation):3
+
+! layout[4] option = symbols
+  * mumle:ralt_dictation = +mumle(ralt_dictation):4

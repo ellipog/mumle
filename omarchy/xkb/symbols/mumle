@@ -1,0 +1,7 @@
+// Right Alt as mumle's dictation key: XF86Dictate, which is neither Alt nor AltGr, and doesn't
+// repeat. Right Ctrl does AltGr instead. The rules apply it to each layout's group.
+partial modifier_keys
+xkb_symbols "ralt_dictation" {
+    key <RALT> { type = "ONE_LEVEL", repeat = No, symbols[Group1] = [ XF86Dictate ] };
+    include "level3(switch)"
+};
