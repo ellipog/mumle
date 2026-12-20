@@ -9,6 +9,7 @@ import config.{config_dir, default_path, load}
 import daemon.{serve, socket_name}
 import text.{take_lines}
 import keys
+import styles
 import words
 
 /// Starts recording.
@@ -46,6 +47,8 @@ struct CleanArgs {
     text: List<String>
     /// The profile to use.
     profile: String = "default"
+    /// Write it the way this app's style says, by its window class.
+    app: String = ""
 }
 
 /// Adds a word to the word bank, or what it's heard as to one that's there.
@@ -264,7 +267,14 @@ fn main() {
                 eprintln("mumle: clean needs some text")
                 exit(1)
             }
-            ask("clean {c.profile} {text}")
+            if c.app.is_empty() {
+                ask("clean {c.profile} {text}")
+            } else if c.app.split_whitespace().len() != 1 {
+                eprintln("mumle: a window class has no spaces")
+                exit(1)
+            } else {
+                ask("clean-for {c.app} {c.profile} {text}")
+            }
         },
         Cmd.AddWord(w) => {
             let cfg = match load(path) {
@@ -294,6 +304,7 @@ fn main() {
                 ok(c) => {
                     println("config: {c.path}")
                     println("words: {c.words} ({words.load(c.words).len()} words)")
+                    println("styles: {styles.describe(c.styles)}")
                     println("mic: {if c.mic.is_empty() { String("the default source") } else { c.mic.copy() }}")
                     println("send key: {if c.send_key.is_empty() { String("none") } else { c.send_key.copy() }}")
                     println("idle: {if c.idle_minutes <= 0 { String("servers keep running") } else { "servers stop after {c.idle_minutes} min unused" }}")

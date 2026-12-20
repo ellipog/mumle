@@ -59,6 +59,8 @@ pub struct Config {
     pub max_seconds: i64
     pub history: bool
     pub words: String
+    /// Each app's style, which the Omarchy shell plugin edits.
+    pub styles: String
     /// Window classes that paste with Ctrl+Shift+V.
     pub terminals: List<String>
     /// Window classes that take a paste with no text field focused, into their message box.
@@ -348,6 +350,7 @@ pub fn from_text(text: String, path: String) -> Config ! Error {
         max_seconds: try number(doc, "", "", "max_seconds", 300),
         history: try flag(doc, "", "", "history", true),
         words: expand(try text_at(doc, "", "", "words", "{config_dir()}/words.txt")),
+        styles: expand(try text_at(doc, "", "", "styles", "{config_dir()}/styles.json")),
         terminals: try texts(doc, "terminals", default_terminals()),
         paste_anywhere: try texts(doc, "paste_anywhere", ["com.t3tools.T3Code"]),
         idle_minutes: try number(doc, "", "", "idle_minutes", 3),
