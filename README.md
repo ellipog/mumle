@@ -1,6 +1,6 @@
 # mumle
 
-Dictation for Hyprland on Linux. Press a hotkey, speak, and the text is typed into the focused window. When nothing is focused, it shows in a card with Copy and Dismiss.
+Dictation for Hyprland on Linux. Press a hotkey, speak, and the text is typed into the focused text field. When no field has focus, it shows in a card with Copy and Dismiss.
 
 A small local model cleans up the transcript (filler words, self-corrections, punctuation), and a word bank fixes words the speech-to-text model gets wrong.
 
@@ -95,6 +95,18 @@ Then uncomment the last three lines of `~/.config/mumle/shortcuts.lua`, and run 
 
 Let go of every key before the text arrives. Text typed while a modifier is still down can reach Hyprland as shortcuts.
 
+### Enter to send
+
+While a dictation runs, Enter stops it, and once the text is in, mumle presses Enter for you, which sends a chat message or runs a command. Enter goes back to the windows as soon as the dictation ends. `send_key` in the config picks another key, and `send_key = ""` leaves Enter alone.
+
+## Text fields
+
+With fcitx5 running, as it does on Omarchy, mumle asks it whether a text field has focus before typing. When the window has none, the text goes on the card instead of into the window as keys.
+
+Windows in `paste_anywhere` put a paste into their message box when no field has focus, so mumle pastes there anyway, and presses the send key only once the paste has put a field in focus. T3 Code is on the list by default.
+
+Windows that fcitx5 doesn't know get the text either way.
+
 ## Commands
 
 | Command | |
@@ -103,6 +115,7 @@ Let go of every key before the text arrives. Text typed while a modifier is stil
 | `mumle start [profile]` | Starts recording |
 | `mumle stop` | Stops recording and types what was said |
 | `mumle toggle [profile]` | Starts recording, or stops it and types |
+| `mumle send` | Stops recording, and presses the send key once the text is in. The send key runs it |
 | `mumle cancel` | Throws away the recording or the dictation in progress |
 | `mumle last` | Prints the last dictation, with what was heard and how long each step took |
 | `mumle copy` | Copies the last dictation |
@@ -121,7 +134,7 @@ To run with another config file, put it before the command: `mumle --config PATH
 [config.example.toml](config.example.toml) lists every key with its default. The ones you're most likely to change:
 
 - `mic`: the PipeWire source to record from. Empty uses the default.
-- `output`: `type` types with wtype. `paste` puts the text on the clipboard and presses Ctrl+V, or Ctrl+Shift+V in the `terminals`. `card` always shows the card.
+- `output`: `type` types with wtype. `paste` puts the text on the clipboard, presses Ctrl+V (Ctrl+Shift+V in the `terminals`), and then puts back what the clipboard held. `card` always shows the card. Pasting is faster: a 260-character sentence takes about 30 ms to paste and about 1 s to type.
 - `[stt]` and `[cleanup]`: the servers' URLs, and the `start` commands mumle runs when it starts. Leave `start` out to run a server yourself.
 
 ### Profiles

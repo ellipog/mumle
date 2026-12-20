@@ -2,14 +2,17 @@ import std.fs.{append_text, make_dir_all, read, read_text, write_text}
 import std.http.{Header, Request, get, post}
 import std.json.{Json, parse}
 import std.net.{Conn, Event, Net, NetError, Waker}
-import std.process.{Child, Command, Stdio}
+import std.process.{Child, Command, Stdio, current_exe}
 import std.signal.{handle}
 import std.time.{Instant}
 import std.wave.{Wave}
 import config.{Config, Profile, state_dir}
+import keys.{Clip, copy_text, restore_clipboard, save_clipboard, shell_word, wtype}
+import caret.{Caret, caret}
 import text.{clip, take_lines}
 import words.{Entry}
 import cleanup
+import keys
 import stt
 import words
 
@@ -42,6 +45,10 @@ struct Running {
 const SLOW_SECONDS: f64 = 60.0
 const GIVE_UP_SECONDS: f64 = 180.0
 
+/// How long after a paste the clipboard goes back to what it held, for the window to have read
+/// the paste first.
+const CLIP_SECONDS: f64 = 0.6
+
 /// What one dictation has got to.
 struct Job {
     profile: Profile
@@ -53,6 +60,8 @@ struct Job {
     stt_ms: f64
     cleanup_ms: f64
     sent: Instant
+    /// Whether to press the send key after typing the text.
+    send: bool
 }
 
 struct Daemon {
@@ -71,10 +80,21 @@ struct Daemon {
     stop_at: Instant?
     peak: f64
     level_sent: Instant
+    /// The loudest level since the last one sent, so a short syllable still shows.
+    level_top: f64
+    /// Whether the send key is bound to `mumle send`, which it is for as long as a dictation runs.
+    bound: bool
     request: Request?
     entries: List<Entry>
     servers: List<Running>
     typers: List<Child>
+    /// The clipboard from before a paste, put back once the window has read the paste.
+    saved_clip: Clip?
+    clip_taken: Instant
+    /// A window that got a paste with no field focused, to press the send key in if it's taken
+    /// the paste into a field.
+    send_in: String?
+    pasted_at: Instant
     last: Json
     quit: bool
 }
@@ -149,7 +169,57 @@ impl Daemon {
 
     fn set_phase(mut self, phase: String) {
         self.phase = phase.copy()
+        if phase == "idle" {
+            self.unbind_send()
+        }
         self.broadcast(self.state_json())
+    }
+
+    // The send key.
+
+    /// Binds the send key to `mumle send` for the dictation that's starting.
+    fn bind_send(mut self) {
+        if self.cfg.send_key.is_empty() or self.bound {
+            return
+        }
+        let exe = current_exe()
+        let mumle = if exe.is_empty() { String("mumle") } else { shell_word(exe) }
+        self.bound = keys.bind(self.cfg.send_key, "{mumle} send", "Stop dictation and send")
+    }
+
+    /// Gives the send key back to the windows.
+    fn unbind_send(mut self) {
+        if self.bound {
+            self.bound = false
+            _ = keys.unbind(self.cfg.send_key)
+        }
+    }
+
+    /// Stops the dictation, or marks one that's past recording, to press the send key after its
+    /// text. With no dictation the key was pressed for a window, which gets it.
+    fn send_after(mut self, c: Conn) {
+        if let taken = self.job.take() {
+            var j = taken
+            let typed = j.reply == none
+            j.send = typed
+            self.job = some(j)
+            if typed {
+                if self.phase == "recording" {
+                    self.stop(c)
+                } else {
+                    self.send(c, self.state_json())
+                }
+                return
+            }
+        }
+        // Left bound by a daemon that didn't get to give it back.
+        _ = keys.unbind(self.cfg.send_key)
+        self.bound = false
+        match wtype("", [], self.cfg.send_key, 0).spawn() {
+            ok(t) => self.typers.push(t),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+        self.send(c, self.state_json())
     }
 
     fn error(self, message: String) {
@@ -299,11 +369,13 @@ impl Daemon {
         }
         self.audio = []
         self.peak = 0.0
+        self.level_top = 0.0
         self.rec_started = now()
         self.stop_at = none
-        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now() })
+        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
         self.set_phase("recording")
         self.send(c, self.state_json())
+        self.bind_send()
     }
 
     fn stop(mut self, c: Conn) {
@@ -325,10 +397,12 @@ impl Daemon {
         }
         let l = level(chunk)
         self.peak = self.peak.max(l)
+        self.level_top = self.level_top.max(l)
         self.audio.extend(chunk)
         if now().secs_since(self.level_sent) >= 0.05 {
             self.level_sent = now()
-            self.broadcast(obj([(String("event"), js("level")), (String("level"), num(l))]))
+            self.broadcast(obj([(String("event"), js("level")), (String("level"), num(self.level_top))]))
+            self.level_top = 0.0
         }
         return ended
     }
@@ -609,12 +683,31 @@ impl Daemon {
                 how = String("card")
             }
         }
+        // Keys pressed with no text field focused can do anything in a window, so the text goes on
+        // the card then, unless the window takes a paste into its message box anyway.
+        var no_field = false
+        if how == "type" or how == "paste" {
+            if caret(window) == Caret.NoField {
+                no_field = true
+                how = if self.cfg.paste_anywhere.contains(window) { String("paste") } else { String("card") }
+            }
+        }
+        // Before typing, or wtype's own press of the send key would run `mumle send`.
+        self.unbind_send()
+        let then_key = if job.send { self.cfg.send_key.copy() } else { String() }
         // A line break typed or pasted presses Enter, which in a terminal or a chat runs or sends
         // the first line, so what goes into a window is one line.
         if how == "type" {
-            self.type_text(text.split_whitespace().join(" "))
+            self.type_text(text.split_whitespace().join(" "), then_key)
+        } else if how == "paste" and no_field {
+            // The send key waits to see that the paste went into a field.
+            self.paste_text(text.split_whitespace().join(" "), window, String())
+            if not then_key.is_empty() {
+                self.send_in = some(window.copy())
+                self.pasted_at = now()
+            }
         } else if how == "paste" {
-            self.paste_text(text.split_whitespace().join(" "), window)
+            self.paste_text(text.split_whitespace().join(" "), window, then_key)
         }
         var pairs: List<(String, Json)> = [
             (String("event"), js("result")),
@@ -628,6 +721,12 @@ impl Daemon {
         ]
         if let why = rejected {
             pairs.push((String("raw_because"), js(why)))
+        }
+        if no_field {
+            pairs.push((String("no_field"), Json.Bool(true)))
+        }
+        if not then_key.is_empty() and (how == "type" or how == "paste") and not no_field {
+            pairs.push((String("sent"), Json.Bool(true)))
         }
         let ev = obj(pairs)
         self.last = ev.copy()
@@ -646,26 +745,60 @@ impl Daemon {
         self.set_phase("idle")
     }
 
-    fn type_text(mut self, text: String) {
-        match Command.new("wtype").args(["--", text.copy()]).stdin(Stdio.Null).stdout(Stdio.Null).spawn() {
+    /// Types the text, and then presses `then_key` unless it's empty.
+    fn type_text(mut self, text: String, then_key: String) {
+        match wtype(text, [], then_key, 50).spawn() {
             ok(c) => self.typers.push(c),
             err(e) => self.error("can't run wtype: {e}"),
         }
     }
 
-    fn paste_text(mut self, text: String, window: String) {
-        match Command.new("wl-copy").input_text(text.copy()).stdout(Stdio.Null).status() {
-            ok(_) => {},
-            err(e) => {
-                self.error("can't run wl-copy: {e}")
-                return
-            },
+    /// Pastes the text, and then presses `then_key` unless it's empty. The clipboard goes back to
+    /// what it held once the window has read it.
+    fn paste_text(mut self, text: String, window: String, then_key: String) {
+        // With a paste of mumle's own still on the clipboard, what to put back is saved already.
+        if self.saved_clip == none {
+            self.saved_clip = save_clipboard()
+        }
+        self.clip_taken = now()
+        if not copy_text(text) {
+            self.error("can't put the text on the clipboard with wl-copy")
+            return
         }
         let terminal = self.cfg.terminals.any(|t| t == window)
-        let keys: List<String> = if terminal { ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] } else { ["-M", "ctrl", "-k", "v", "-m", "ctrl"] }
-        match Command.new("wtype").args(keys).stdin(Stdio.Null).stdout(Stdio.Null).spawn() {
+        let chord: List<String> = if terminal { ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] } else { ["-M", "ctrl", "-k", "v", "-m", "ctrl"] }
+        // The window reads the clipboard after Ctrl+V, so the send key waits a little longer.
+        match wtype("", chord, then_key, 150).spawn() {
             ok(c) => self.typers.push(c),
             err(e) => self.error("can't run wtype: {e}"),
+        }
+    }
+
+    /// Puts the clipboard back after a paste, and presses the send key after a paste into a window
+    /// that had no field focused, once the paste has put one in focus.
+    fn tend_paste(mut self) {
+        if self.saved_clip != none and now().secs_since(self.clip_taken) >= CLIP_SECONDS {
+            self.put_clipboard_back()
+        }
+        if self.send_in == none or now().secs_since(self.pasted_at) < 0.25 {
+            return
+        }
+        let window = self.send_in.take() ?? String()
+        if active_window() != window or caret(window) != Caret.Field {
+            eprintln("mumle: the paste didn't put a text field in focus, so the send key stays unpressed")
+            return
+        }
+        match wtype("", [], self.cfg.send_key, 0).spawn() {
+            ok(t) => self.typers.push(t),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+    }
+
+    fn put_clipboard_back(mut self) {
+        if let saved = self.saved_clip.take() {
+            if not restore_clipboard(saved) {
+                self.error("can't put the clipboard back with wl-copy")
+            }
         }
     }
 
@@ -708,7 +841,7 @@ impl Daemon {
             return
         }
         self.entries = words.load(self.cfg.words)
-        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now() })
+        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
         self.clean_up(text)
     }
 
@@ -730,7 +863,7 @@ impl Daemon {
                 return
             },
         }
-        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now() })
+        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), send: false })
         self.audio = bytes
         self.transcribe()
     }
@@ -752,6 +885,8 @@ impl Daemon {
             } else {
                 self.start(arg, c)
             }
+        } else if cmd == "send" {
+            self.send_after(c)
         } else if cmd == "cancel" {
             self.cancel()
             self.send(c, self.state_json())
@@ -809,6 +944,9 @@ impl Daemon {
     fn poll_timeout(self) -> i64 {
         if self.phase == "recording" {
             return 20
+        }
+        if self.saved_clip != none or self.send_in != none {
+            return 50
         }
         if not self.ready() {
             return 250
@@ -878,10 +1016,16 @@ pub fn serve(cfg: own Config) ! Error {
         peak: 0.0,
         loading_since: now(),
         level_sent: now(),
+        level_top: 0.0,
+        bound: false,
         request: none,
         entries: [],
         servers: [],
         typers: [],
+        saved_clip: none,
+        clip_taken: now(),
+        send_in: none,
+        pasted_at: now(),
         last: obj([(String("event"), js("result")), (String("text"), js(""))]),
         quit: false,
     }
@@ -905,9 +1049,11 @@ pub fn serve(cfg: own Config) ! Error {
         d.tend_recording()
         d.tend_request()
         d.reap()
+        d.tend_paste()
     }
     println("mumle: stopping")
     d.cancel()
+    d.put_clipboard_back()
     d.stop_servers()
     _ = d.net.drain(1000)
 }

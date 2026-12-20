@@ -1,0 +1,158 @@
+import std.process.{Command, Stdio}
+
+/// Whether `key` is a key name such as `Return` or `KP_Enter`, which is safe to put into Lua and
+/// onto a command line as it is.
+pub fn is_key_name(key: String) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for b in key.to_bytes() {
+        let letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        let digit = b >= 48 and b <= 57
+        if not letter and not digit and b != 95 {
+            return false
+        }
+    }
+    return true
+}
+
+/// `s` inside a Lua string's double quotes.
+fn lua_text(s: String) -> String {
+    return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+/// `s` as one shell word.
+pub fn shell_word(s: String) -> String {
+    return "'{s.replace("'", "'\\''")}'"
+}
+
+/// Runs Lua in Hyprland. False when it can't, such as with a Hyprland that has no Lua config.
+fn eval(code: String) -> bool {
+    match Command.new("hyprctl").args(["eval", code.copy()]).stdin(Stdio.Null).output() {
+        ok(out) => return out.status.success(),
+        err(_) => return false,
+    }
+}
+
+/// Binds `key`, with no modifiers, to run `command` in Hyprland, in place of what the key does.
+pub fn bind(key: String, command: String, description: String) -> bool {
+    return eval("hl.bind(\"{key}\", hl.dsp.exec_cmd(\"{lua_text(command)}\"), \{ description = \"{lua_text(description)}\" \})")
+}
+
+/// Takes `key`'s bind away again. Binds with modifiers, such as Super + `key`, stay.
+pub fn unbind(key: String) -> bool {
+    return eval("hl.unbind(\"{key}\")")
+}
+
+/// The command that presses `key` in the focused window, after typing `text` if it isn't empty.
+/// The text goes to wtype on its standard input, so text that starts with `-` isn't read as an
+/// option, and `wait_ms` comes between, for a pasted text to arrive first.
+pub fn wtype(text: String, keys: List<String>, then_key: String, wait_ms: u32) -> Command {
+    var args: List<String> = []
+    if not text.is_empty() {
+        args.push("-")
+    }
+    args.extend(keys)
+    if not then_key.is_empty() {
+        // wtype refuses `-s 0`.
+        if wait_ms > 0 {
+            args.extend(["-s", "{wait_ms}"])
+        }
+        args.extend(["-k", then_key.copy()])
+    }
+    var c = Command.new("wtype").args(args).stdout(Stdio.Null)
+    c = if text.is_empty() { c.stdin(Stdio.Null) } else { c.input_text(text) }
+    return c
+}
+
+/// What the clipboard held before a paste, to put back after it.
+pub struct Clip {
+    pub kind: String
+    pub bytes: List<u8>
+}
+
+/// Which of the clipboard's types to keep: its text, or else its image. None for a password a
+/// password manager copied, which is better left gone, and for anything else.
+fn kind_to_keep(types: List<String>) -> String? {
+    if types.contains("x-kde-passwordManagerHint") {
+        return none
+    }
+    for t in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        if types.contains(t) {
+            return some(String(t))
+        }
+    }
+    for t in types {
+        if t.starts_with("image/") {
+            return some(t.copy())
+        }
+    }
+    return none
+}
+
+/// What `c` prints, or none when it can't run or fails.
+fn printed(c: own Command) -> List<u8>? {
+    match c.stdin(Stdio.Null).output() {
+        ok(out) => return if out.status.success() { some(out.stdout) } else { none },
+        err(_) => return none,
+    }
+}
+
+/// The clipboard's text or image, or none when it holds neither.
+pub fn save_clipboard() -> Clip? {
+    // A window that holds the clipboard and hangs would hold the daemon up too, hence the timeouts.
+    let listed = printed(Command.new("wl-paste").args(["--list-types"]).timeout(500)) else {
+        return none
+    }
+    let types: List<String> = (String.from_utf8(listed) ?? String()).lines().map(|l| l.trim().copy())
+    let kind = kind_to_keep(types) else {
+        return none
+    }
+    let bytes = printed(Command.new("wl-paste").args(["--no-newline", "--type", kind.copy()]).timeout(1000)) else {
+        return none
+    }
+    return some(Clip { kind: kind, bytes: bytes })
+}
+
+/// Puts `text` on the clipboard.
+pub fn copy_text(text: String) -> bool {
+    // wl-copy stays behind to serve the clipboard, so its output can't be waited for.
+    match Command.new("wl-copy").input_text(text.copy()).stdout(Stdio.Null).status() {
+        ok(s) => return s.success(),
+        err(_) => return false,
+    }
+}
+
+/// Puts a saved clipboard back.
+pub fn restore_clipboard(clip: Clip) -> bool {
+    match Command.new("wl-copy").args(["--type", clip.kind.copy()]).input(clip.bytes.copy()).stdout(Stdio.Null).status() {
+        ok(s) => return s.success(),
+        err(_) => return false,
+    }
+}
+
+@test
+fn keeps_text_then_images() {
+    assert(kind_to_keep(["text/html", "text/plain;charset=utf-8", "UTF8_STRING"]) == some(String("text/plain;charset=utf-8")))
+    assert(kind_to_keep(["UTF8_STRING", "STRING"]) == some(String("UTF8_STRING")))
+    assert(kind_to_keep(["image/png", "text/uri-list"]) == some(String("image/png")))
+    assert(kind_to_keep(["text/plain", "x-kde-passwordManagerHint"]) == none)
+    assert(kind_to_keep(["application/x-thing"]) == none)
+    assert(kind_to_keep([]) == none)
+}
+
+@test
+fn knows_a_key_name() {
+    assert(is_key_name("Return"))
+    assert(is_key_name("KP_Enter"))
+    assert(is_key_name("F12"))
+    assert(not is_key_name(""))
+    assert(not is_key_name("Return\")"))
+    assert(not is_key_name("SUPER + Return"))
+}
+
+@test
+fn quotes_for_lua_and_the_shell() {
+    assert(lua_text("say \"hi\" \\ there") == "say \\\"hi\\\" \\\\ there")
+    assert(shell_word("/home/a b/it's/mumle") == "'/home/a b/it'\\''s/mumle'")
+}

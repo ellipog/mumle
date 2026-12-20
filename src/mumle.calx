@@ -8,6 +8,7 @@ import std.thread.{sleep}
 import config.{config_dir, default_path, load}
 import daemon.{serve, socket_name}
 import text.{take_lines}
+import keys
 import words
 
 /// Starts recording.
@@ -66,6 +67,8 @@ enum Cmd {
     /// Stops recording and types what was said.
     Stop
     Toggle(ToggleArgs)
+    /// Stops recording, and presses the send key once the text is typed. The send key runs it.
+    Send
     /// Throws away the recording or the dictation in progress.
     Cancel
     /// Prints the daemon's state.
@@ -146,6 +149,26 @@ fn ask(line: String) {
     }
 }
 
+/// Asks the daemon to send the dictation. A daemon that's gone may have left the send key bound
+/// to this, so it's given back and passed on to the window.
+fn send(path: String) {
+    if talk("send", |l| println(l)) {
+        return
+    }
+    let key = match load(path) {
+        ok(c) => c.send_key.copy(),
+        err(_) => String("Return"),
+    }
+    if not key.is_empty() {
+        _ = keys.unbind(key)
+        match keys.wtype("", [], key, 0).status() {
+            ok(_) => {},
+            err(e) => eprintln("mumle: can't run wtype: {e}"),
+        }
+    }
+    not_running()
+}
+
 fn watch() {
     loop {
         let went = talk("watch", |l| {
@@ -219,6 +242,7 @@ fn main() {
         Cmd.Start(s) => ask("start {s.profile}"),
         Cmd.Stop => ask("stop"),
         Cmd.Toggle(t) => ask("toggle {t.profile}"),
+        Cmd.Send => send(path),
         Cmd.Cancel => ask("cancel"),
         Cmd.Status => ask("status"),
         Cmd.Last => ask("last"),
@@ -271,6 +295,8 @@ fn main() {
                     println("config: {c.path}")
                     println("words: {c.words} ({words.load(c.words).len()} words)")
                     println("mic: {if c.mic.is_empty() { String("the default source") } else { c.mic.copy() }}")
+                    println("send key: {if c.send_key.is_empty() { String("none") } else { c.send_key.copy() }}")
+                    println("paste anywhere: {c.paste_anywhere.join(", ")}")
                     for p in c.profiles {
                         println("profile {p.name}: {p.stt.api} {p.stt.url}, cleanup {if p.cleanup.enabled { p.cleanup.url.copy() } else { String("off") }}, output {p.output}")
                     }

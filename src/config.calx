@@ -2,6 +2,7 @@ import std.env.{variable}
 import std.fs.{exists, read_text}
 import std.json.{Json}
 import std.toml.{Toml, parse}
+import keys.{is_key_name}
 
 /// The speech-to-text server.
 pub struct Stt {
@@ -59,6 +60,10 @@ pub struct Config {
     pub words: String
     /// Window classes that paste with Ctrl+Shift+V.
     pub terminals: List<String>
+    /// Window classes that take a paste with no text field focused, into their message box.
+    pub paste_anywhere: List<String>
+    /// The key that stops a dictation and presses itself after the text, or empty for none.
+    pub send_key: String
     pub profiles: List<Profile>
     pub servers: List<Server>
 }
@@ -328,6 +333,11 @@ pub fn from_text(text: String, path: String) -> Config ! Error {
             profiles.push(prof)
         }
     }
+    // It goes into Hyprland's Lua and onto wtype's command line.
+    let send_key = try text_at(doc, "", "", "send_key", "Return")
+    if not send_key.is_empty() and not is_key_name(send_key) {
+        fail Error.new("{path}: send_key should be a key name such as Return, not \"{send_key}\"")
+    }
     return Config {
         path: path.copy(),
         mic: try text_at(doc, "", "", "mic", ""),
@@ -335,6 +345,8 @@ pub fn from_text(text: String, path: String) -> Config ! Error {
         history: try flag(doc, "", "", "history", true),
         words: expand(try text_at(doc, "", "", "words", "{config_dir()}/words.txt")),
         terminals: try texts(doc, "terminals", default_terminals()),
+        paste_anywhere: try texts(doc, "paste_anywhere", ["com.t3tools.T3Code"]),
+        send_key: send_key,
         profiles: profiles,
         servers: servers,
     }
@@ -411,6 +423,17 @@ fn profiles_override_the_top_level() ! Error {
     assert(c.servers[0].uses == ["default.stt"])
     assert(c.servers[1].uses == ["default.cleanup", "no.cleanup"])
     assert(c.servers[2].uses == ["no.stt"])
+}
+
+@test
+fn takes_a_send_key() {
+    assert(from_text("", "x.toml")!.send_key == "Return")
+    assert(from_text("send_key = \"\"", "x.toml")!.send_key == "")
+    assert(from_text("send_key = \"KP_Enter\"", "x.toml")!.send_key == "KP_Enter")
+    match from_text("send_key = 'Return\") os.exit('", "x.toml") {
+        ok(_) => panic("a send_key that isn't a key name was taken"),
+        err(e) => assert("{e}".contains("send_key should be a key name")),
+    }
 }
 
 @test

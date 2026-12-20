@@ -10,12 +10,17 @@ max_seconds = 300
 # Keep each dictation in ~/.local/state/mumle/history.jsonl.
 history = true
 words = "~/.config/mumle/words.txt"
-# "type" types the text with wtype, "paste" puts it on the clipboard and presses Ctrl+V
-# (Ctrl+Shift+V in terminals), "card" always shows the result card. With no focused window the
-# card shows either way.
+# "type" types the text with wtype, "paste" puts it on the clipboard, presses Ctrl+V
+# (Ctrl+Shift+V in terminals) and puts the clipboard back, "card" always shows the result card.
+# With no focused text field the card shows either way.
 output = "type"
 # Window classes that get Ctrl+Shift+V when pasting.
 terminals = ["Alacritty", "kitty", "foot", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "xterm-256color"]
+# Window classes that put a paste into their message box when no text field has focus.
+paste_anywhere = ["com.t3tools.T3Code"]
+# While a dictation runs, this key stops it, and mumle presses it once the text is in. Empty
+# leaves the key alone.
+send_key = "Return"
 
 [stt]
 url = "http://127.0.0.1:8096/v1/audio/transcriptions"
