@@ -1,0 +1,124 @@
+import std.fs.{exists, read_text}
+import std.json.{Json, parse}
+import text.{clip}
+
+/// How dictated text is written for one app, from `styles.json`, which the Omarchy shell plugin
+/// edits:
+///
+/// ```json
+/// { "apps": { "discord": { "style": "casual" },
+///             "foot": { "style": "custom", "lowercase": true, "period": false,
+///                       "cleanup": true, "notes": "Shell commands." } } }
+/// ```
+pub struct Style {
+    /// `default`, `casual`, `formal`, `verbatim` or `custom`.
+    pub name: String
+    pub lowercase: bool
+    /// Whether a period at the end stays.
+    pub period: bool
+    /// Whether the cleanup model runs. Without it the text is the transcript, with the word bank.
+    pub cleanup: bool
+    /// More instructions for the cleanup model.
+    pub notes: String
+}
+
+/// The built-in style called `name`.
+pub fn preset(name: String) -> Style? {
+    if name == "default" {
+        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: true, notes: String() })
+    }
+    if name == "casual" {
+        return some(Style { name: name.copy(), lowercase: true, period: false, cleanup: true, notes: String("Casual chat: keep slang and abbreviations.") })
+    }
+    if name == "formal" {
+        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: true, notes: String("Formal and polite: complete sentences, with no filler or slang such as yeah, lol or gonna.") })
+    }
+    if name == "verbatim" {
+        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: false, notes: String() })
+    }
+    return none
+}
+
+/// The style for apps with none of their own.
+pub fn plain() -> Style {
+    return preset("default") ?? Style { name: String("default"), lowercase: false, period: true, cleanup: true, notes: String() }
+}
+
+fn flag(entry: Json, key: String, fallback: bool) -> bool {
+    return entry.get(key)?.as_bool() ?? fallback
+}
+
+/// The style for windows of `class` in the text of a `styles.json`. Anything it doesn't know
+/// gets the default style.
+pub fn style_for(text: String, class: String) -> Style {
+    if class.is_empty() {
+        return plain()
+    }
+    let doc = match parse(text) {
+        ok(j) => j,
+        err(_) => return plain(),
+    }
+    let entry = doc.get("apps")?.get(class) else {
+        return plain()
+    }
+    let name = entry.get("style")?.as_str() ?? "default"
+    if name != "custom" {
+        return preset(name) ?? plain()
+    }
+    let notes = entry.get("notes")?.as_str() ?? ""
+    return Style {
+        name: String("custom"),
+        lowercase: flag(entry, "lowercase", false),
+        period: flag(entry, "period", true),
+        cleanup: flag(entry, "cleanup", true),
+        // It goes into every request's prompt.
+        notes: clip(notes.trim(), 500),
+    }
+}
+
+/// The style for windows of `class`, from the `styles.json` at `path`.
+pub fn load(path: String, class: String) -> Style {
+    if not exists(path) {
+        return plain()
+    }
+    match read_text(path) {
+        ok(t) => return style_for(t ?? String(), class),
+        err(_) => return plain(),
+    }
+}
+
+/// `text` as the style writes it.
+pub fn apply(style: Style, text: String) -> String {
+    var t = text.copy()
+    if style.lowercase {
+        t = t.to_lower_root()
+    }
+    if not style.period and t.ends_with(".") and not t.ends_with("..") {
+        t = t.trim_suffix(".").copy()
+    }
+    return t
+}
+
+@test
+fn finds_an_apps_style() {
+    let file = "\{\"apps\": \{\"discord\": \{\"style\": \"casual\"\}, \"foot\": \{\"style\": \"custom\", \"lowercase\": true, \"period\": false, \"cleanup\": false, \"notes\": \" Shell commands. \"\}, \"odd\": \{\"style\": \"loud\"\}\}\}"
+    assert(style_for(file, "discord").name == "casual")
+    assert(style_for(file, "discord").lowercase)
+    let foot = style_for(file, "foot")
+    assert(foot.name == "custom" and foot.lowercase and not foot.period and not foot.cleanup)
+    assert(foot.notes == "Shell commands.")
+    assert(style_for(file, "odd").name == "default")
+    assert(style_for(file, "chromium").name == "default")
+    assert(style_for(file, "").name == "default")
+    assert(style_for("not json", "discord").name == "default")
+}
+
+@test
+fn writes_the_way_the_style_says() {
+    let casual = preset("casual")!
+    assert(apply(casual, "Yeah, I think Øystein should push it tonight.") == "yeah, i think øystein should push it tonight")
+    assert(apply(casual, "Did it work?") == "did it work?")
+    assert(apply(casual, "Well...") == "well...")
+    let formal = preset("formal")!
+    assert(apply(formal, "I think we should push it tonight.") == "I think we should push it tonight.")
+}
