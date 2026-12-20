@@ -1,5 +1,6 @@
 import std.fs.{exists, read_text}
 import std.json.{Json, parse}
+import std.regex.{Regex}
 import text.{clip}
 
 /// How dictated text is written for one app, from `styles.json`, which the Omarchy shell plugin
@@ -16,32 +17,107 @@ pub struct Style {
     pub lowercase: bool
     /// Whether a period at the end stays.
     pub period: bool
+    /// Whether apostrophes stay, as in "don't" and "Elliot's".
+    pub apostrophes: bool
+    /// Whether commas stay.
+    pub commas: bool
+    /// Whether the marks that end words and sentences stay: `.`, `,`, `!`, `?`, `;` and `:`.
+    pub punctuation: bool
     /// Whether the cleanup model runs. Without it the text is the transcript, with the word bank.
     pub cleanup: bool
-    /// More instructions for the cleanup model.
+    /// Instructions the cleanup model rewrites the cleaned text by, in a request of its own. Empty
+    /// when mumle follows all of them itself.
     pub notes: String
+}
+
+fn style(name: String, lowercase: bool, period: bool, cleanup: bool, notes: String) -> Style {
+    return Style { name: name.copy(), lowercase: lowercase, period: period, apostrophes: true, commas: true, punctuation: true, cleanup: cleanup, notes: notes.copy() }
 }
 
 /// The built-in style called `name`.
 pub fn preset(name: String) -> Style? {
     if name == "default" {
-        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: true, notes: String() })
+        return some(style(name, false, true, true, ""))
     }
     if name == "casual" {
-        return some(Style { name: name.copy(), lowercase: true, period: false, cleanup: true, notes: String("Casual chat: keep slang and abbreviations.") })
+        // The cleanup keeps slang anyway, so casual needs no request of its own.
+        return some(style(name, true, false, true, ""))
     }
     if name == "formal" {
-        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: true, notes: String("Formal and polite: complete sentences, with no filler or slang such as yeah, lol or gonna.") })
+        return some(style(name, false, true, true, "Formal and polite: complete sentences, with no filler or slang such as yeah, lol or gonna."))
     }
     if name == "verbatim" {
-        return some(Style { name: name.copy(), lowercase: false, period: true, cleanup: false, notes: String() })
+        return some(style(name, false, true, false, ""))
     }
     return none
 }
 
 /// The style for apps with none of their own.
 pub fn plain() -> Style {
-    return preset("default") ?? Style { name: String("default"), lowercase: false, period: true, cleanup: true, notes: String() }
+    return preset("default") ?? style("default", false, true, true, "")
+}
+
+/// Whether `w` says no to what else its clause names, as "no" in "no apostrophes".
+fn says_no(w: String) -> bool {
+    let no: List<String> = ["no", "not", "without", "never", "dont", "don't", "avoid", "skip", "drop", "remove", "zero", "none", "nothing", "lose", "ditch"]
+    return no.contains(w)
+}
+
+/// Follows the one clause of an app's instructions, if it asks for one of the rules mumle follows
+/// itself, as "no apostrophes" or "all lowercase", and says whether it did. The cleanup model
+/// gets the rest, and doesn't always follow such rules: it never drops apostrophes, for one.
+fn follow_clause(s: mut Style, clause: String) -> bool {
+    var word = Regex.new(#"[\w']+"#)!
+    let lower = clause.to_lower_root().replace("’", "'").replace("full stop", "fullstop").replace("upper case", "uppercase").replace("lower case", "lowercase")
+    let ws = word.find_all(lower).map(|m| m.text.copy())
+    // The cleanup keeps the speaker's tone and slang anyway.
+    let casual: List<String> = ["casual", "informal", "chill", "relaxed", "keep", "my", "the", "slang", "tone"]
+    if not ws.is_empty() and ws.all(|w| casual.contains(w)) {
+        return true
+    }
+    let no = ws.any(|w| says_no(w))
+    var known = false
+    for w in ws {
+        if no and w.starts_with("apostroph") {
+            s.apostrophes = false
+            known = true
+        } else if no and w.starts_with("comma") {
+            s.commas = false
+            known = true
+        } else if no and w.starts_with("punctuat") {
+            s.punctuation = false
+            known = true
+        } else if no and (w.starts_with("period") or w.starts_with("fullstop")) {
+            s.period = false
+            known = true
+        } else if no and (w.starts_with("capital") or w.starts_with("uppercase") or w == "caps") {
+            s.lowercase = true
+            known = true
+        } else if not no and w == "lowercase" {
+            s.lowercase = true
+            known = true
+        }
+    }
+    return known
+}
+
+/// `base` with the rules in `notes` that mumle follows itself. When those are all `notes` asks
+/// for, the cleanup model gets no request for the style.
+pub fn follow(base: Style, notes: String) -> Style {
+    var s = base.copy()
+    var clauses = Regex.new(#"(?i)[,;.!?\n]+|\b(and|but|except|unless|also)\b"#)!
+    var all = true
+    for clause in clauses.split(notes) {
+        if clause.trim().is_empty() {
+            continue
+        }
+        if not follow_clause(mut s, clause) {
+            all = false
+        }
+    }
+    // It goes into the prompt.
+    s.notes = if all { String() } else { clip(notes.trim(), 500) }
+    return s
 }
 
 fn flag(entry: Json, key: String, fallback: bool) -> bool {
@@ -66,14 +142,8 @@ pub fn style_for(text: String, class: String) -> Style {
         return preset(name) ?? plain()
     }
     let notes = entry.get("notes")?.as_str() ?? ""
-    return Style {
-        name: String("custom"),
-        lowercase: flag(entry, "lowercase", false),
-        period: flag(entry, "period", true),
-        cleanup: flag(entry, "cleanup", true),
-        // It goes into every request's prompt.
-        notes: clip(notes.trim(), 500),
-    }
+    let base = style("custom", flag(entry, "lowercase", false), flag(entry, "period", true), flag(entry, "cleanup", true), "")
+    return follow(base, notes)
 }
 
 /// The style for windows of `class`, from the `styles.json` at `path`.
@@ -124,12 +194,31 @@ pub fn describe(path: String) -> String {
 }
 
 /// `text` as the style writes it.
-pub fn apply(style: Style, text: String) -> String {
+pub fn apply(s: Style, text: String) -> String {
     var t = text.copy()
-    if style.lowercase {
+    if s.lowercase {
         t = t.to_lower_root()
     }
-    if not style.period and t.ends_with(".") and not t.ends_with("..") {
+    if not s.apostrophes {
+        // Between letters, as in "don't", and after the s of "the students' room". Again until
+        // none are left, since a match uses up the letter after it, as in "y'all'd".
+        var inside = Regex.new(#"(\w)['’](\w)"#)!
+        while inside.is_match(t) {
+            t = inside.replace_all(t, #"${1}${2}"#)
+        }
+        var after_s = Regex.new(#"([sS])['’](\W|$)"#)!
+        t = after_s.replace_all(t, #"${1}${2}"#)
+    }
+    // Only marks at the end of a word, so "5:30", "1,000" and "llama.cpp" keep theirs.
+    if not s.punctuation {
+        var marks = Regex.new(#"[.,!?;:…]+(\s|$)"#)!
+        t = marks.replace_all(t, #"${1}"#)
+    }
+    if not s.commas {
+        var commas = Regex.new(#",(\s|$)"#)!
+        t = commas.replace_all(t, #"${1}"#)
+    }
+    if not s.period and t.ends_with(".") and not t.ends_with("..") {
         t = t.trim_suffix(".").copy()
     }
     return t
@@ -159,4 +248,35 @@ fn writes_the_way_the_style_says() {
     assert(apply(casual, "Well...") == "well...")
     let formal = preset("formal")!
     assert(apply(formal, "I think we should push it tonight.") == "I think we should push it tonight.")
+}
+
+@test
+fn follows_the_rules_in_instructions() {
+    let discord = follow(style("custom", false, true, true, ""), "casual, no uppercase pretty much, no apostrophes")
+    assert(discord.lowercase and not discord.apostrophes and discord.commas)
+    // Casual is what the cleanup does anyway, so the model gets no request for it.
+    assert(discord.notes.is_empty())
+    assert(follow(plain(), "casual, but British spelling").notes == "casual, but British spelling")
+    let all = follow(plain(), "No apostrophes and no commas. Never capitalize anything")
+    assert(not all.apostrophes and not all.commas and all.lowercase and all.period)
+    assert(all.notes.is_empty())
+    assert(follow(plain(), "keep apostrophes").apostrophes)
+    assert(not follow(plain(), "no full stop at the end").period)
+    assert(follow(plain(), "write in lower case").lowercase)
+    assert(not follow(plain(), "skip punctuation").punctuation)
+    assert(follow(plain(), "British spelling").notes == "British spelling")
+    assert(follow(plain(), "").notes.is_empty())
+}
+
+@test
+fn drops_what_the_rules_say() {
+    var s = plain()
+    s.apostrophes = false
+    assert(apply(s, "I don't think it's Elliot’s, or the students' room. 'Quoted' y'all'd") == "I dont think its Elliots, or the students room. 'Quoted' yalld")
+    var c = plain()
+    c.commas = false
+    assert(apply(c, "Well, 1,000 of them, I think.") == "Well 1,000 of them I think.")
+    var p = plain()
+    p.punctuation = false
+    assert(apply(p, "Hey! It's 5:30, see llama.cpp... ok?") == "Hey It's 5:30 see llama.cpp ok")
 }

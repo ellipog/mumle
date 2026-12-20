@@ -68,6 +68,11 @@ struct Job {
     /// The window class the text is for, and how that app wants it written.
     app: String
     style: Style
+    /// The cleaned text, while the cleanup model rewrites it in the app's style.
+    first: String?
+    style_ms: f64
+    /// Why the rewrite in the app's style wasn't used, if it wasn't.
+    style_because: String?
     /// The text a `clean` command gave, to clean up in place of a recording.
     given: String?
     /// Whether to press the send key after typing the text.
@@ -474,7 +479,7 @@ impl Daemon {
         self.level_top = 0.0
         self.rec_started = now()
         self.stop_at = none
-        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: String(), style: styles.plain(), given: none, send: false })
+        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: String(), style: styles.plain(), first: none, style_ms: 0.0, style_because: none, given: none, send: false })
         self.set_phase("recording")
         self.send(c, self.state_json())
         self.bind_send()
@@ -676,42 +681,95 @@ impl Daemon {
             self.clean_up(heard)
             return
         }
-        // Cleaning.
-        job.cleanup_ms = ms
-        let raw = job.raw.copy()
+        // Cleaning, or rewriting the cleaned text in the app's style.
+        let styling = job.first != none
+        if styling {
+            job.style_ms = ms
+        } else {
+            job.cleanup_ms = ms
+        }
+        let input = job.first.copy() ?? job.raw.copy()
         self.job = some(job)
+        let (out, why) = self.checked_answer(mut r, input)
+        if not styling {
+            if why == none and self.restyle(out) {
+                return
+            }
+            self.deliver(out, why)
+            return
+        }
+        // A rewrite that can't be trusted leaves the cleaned text as it was.
+        if let because = why {
+            var j = self.job.take() else return
+            j.style_because = some(because)
+            self.job = some(j)
+            self.deliver(input, none)
+            return
+        }
+        self.deliver(cleanup.lines_like(input, out), none)
+    }
+
+    /// The cleanup server's answer to a request about `input`, with the word bank, or `input`
+    /// itself and why the answer can't be trusted.
+    fn checked_answer(self, r: mut Request, input: String) -> (String, String?) {
         match r.wait() {
             ok(resp) => {
                 let body = String.from_utf8(resp.body) ?? String()
                 if resp.status != 200 {
                     self.error("the cleanup server answered {resp.status}: {clip(body, 300)}")
-                    self.deliver(raw, some("cleanup failed"))
-                    return
+                    return (input.copy(), some(String("cleanup failed")))
                 }
                 match cleanup.response(body) {
                     ok((out, finish)) => {
                         let terms = self.entries.map(|e| e.word.copy())
-                        if let why = cleanup.reject(raw, out, finish) {
-                            self.deliver(raw, some(why))
-                        } else if let term = cleanup.swapped_in(raw, out, terms) {
-                            self.deliver(raw, some("put in {term}"))
-                        } else {
-                            let clean = words.replace(out, self.entries)
-                            self.deliver(clean, none)
+                        if let why = cleanup.reject(input, out, finish) {
+                            return (input.copy(), some(why))
                         }
+                        if let term = cleanup.swapped_in(input, out, terms) {
+                            return (input.copy(), some("put in {term}"))
+                        }
+                        return (words.replace(out, self.entries), none)
                     },
                     err(e) => {
                         self.error("can't read the cleanup answer: {e}")
-                        self.deliver(raw, some("cleanup failed"))
+                        return (input.copy(), some(String("cleanup failed")))
                     },
                 }
             },
             err(e) => {
                 let why = if "{e}".contains("time") { String("cleanup took too long") } else { String("cleanup failed") }
                 self.error("{why}: {e}")
-                self.deliver(raw, some(why))
+                return (input.copy(), some(why))
             },
         }
+    }
+
+    /// Asks the cleanup model to rewrite the cleaned `text` the way the app's instructions say,
+    /// when they ask for anything mumle doesn't do itself. False when there's nothing to ask.
+    fn restyle(mut self, text: String) -> bool {
+        var job = self.job.take() else return false
+        if job.style.notes.is_empty() or text.is_empty() {
+            self.job = some(job)
+            return false
+        }
+        let body = cleanup.request(cleanup.style_prompt(job.style.notes), "", [], text, job.profile.cleanup.model, job.profile.cleanup.options)
+        self.ask_cleanup(job.profile, body, text)
+        job.sent = now()
+        job.first = some(text.copy())
+        self.job = some(job)
+        return true
+    }
+
+    /// Sends `body` to the profile's cleanup server, with as long to answer as `text` needs.
+    fn ask_cleanup(mut self, profile: Profile, body: String, text: String) {
+        var headers: List<Header> = [Header { name: "Content-Type", value: "application/json" }]
+        if not profile.cleanup.api_key.is_empty() {
+            headers.push(Header { name: "Authorization", value: "Bearer {profile.cleanup.api_key}" })
+        }
+        let wait_ms = cleanup.timeout_ms(profile.cleanup.timeout_ms, profile.cleanup.timeout_ms_per_char, text)
+        let next = post(profile.cleanup.url.copy(), headers, body.to_bytes(), wait_ms, 1 << 20)
+        next.wake_on(self.waker)
+        self.request = some(next)
     }
 
     /// Applies the word bank to what the STT heard, then sends it to the cleanup model.
@@ -735,7 +793,7 @@ impl Daemon {
             self.deliver(raw, none)
             return
         }
-        var prompt = match load_prompt(job.profile.cleanup.prompt) {
+        let prompt = match load_prompt(job.profile.cleanup.prompt) {
             ok(p) => p,
             err(e) => {
                 let raw = job.raw.copy()
@@ -745,19 +803,9 @@ impl Daemon {
                 return
             },
         }
-        if not job.style.notes.is_empty() {
-            prompt = "{prompt}\n\nThe app the text goes into wants this style: {job.style.notes}"
-        }
         let examples = if job.profile.cleanup.examples { cleanup.default_examples() } else { [] }
         let body = cleanup.request(prompt, words.for_prompt(self.entries), examples, job.raw, job.profile.cleanup.model, job.profile.cleanup.options)
-        var headers: List<Header> = [Header { name: "Content-Type", value: "application/json" }]
-        if not job.profile.cleanup.api_key.is_empty() {
-            headers.push(Header { name: "Authorization", value: "Bearer {job.profile.cleanup.api_key}" })
-        }
-        let wait_ms = cleanup.timeout_ms(job.profile.cleanup.timeout_ms, job.profile.cleanup.timeout_ms_per_char, job.raw)
-        let next = post(job.profile.cleanup.url.copy(), headers, body.to_bytes(), wait_ms, 1 << 20)
-        next.wake_on(self.waker)
-        self.request = some(next)
+        self.ask_cleanup(job.profile, body, job.raw)
         job.sent = now()
         self.job = some(job)
         self.set_phase("cleaning")
@@ -846,6 +894,12 @@ impl Daemon {
         if not job.app.is_empty() {
             pairs.push((String("app"), js(job.app)))
             pairs.push((String("style"), js(job.style.name)))
+        }
+        if job.first != none {
+            pairs.push((String("style_ms"), num(job.style_ms)))
+        }
+        if let why = job.style_because {
+            pairs.push((String("style_because"), js(why)))
         }
         if no_field {
             pairs.push((String("no_field"), Json.Bool(true)))
@@ -959,9 +1013,9 @@ impl Daemon {
     }
 
     /// Runs the word bank and cleanup on typed text, as if the STT had heard it.
-    fn clean_text(mut self, text: String, profile_name: String, c: Conn) {
+    fn clean_text(mut self, text: String, profile_name: String, c: Conn, app: String) {
         let profile = self.profile_for(profile_name, c) else return
-        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: String(), style: styles.plain(), given: some(text.copy()), send: false })
+        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: app.copy(), style: if app.is_empty() { styles.plain() } else { styles.load(self.cfg.styles, app) }, first: none, style_ms: 0.0, style_because: none, given: some(text.copy()), send: false })
         self.transcribe()
     }
 
@@ -983,7 +1037,7 @@ impl Daemon {
                 return
             },
         }
-        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: String(), style: styles.plain(), given: none, send: false })
+        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), app: String(), style: styles.plain(), first: none, style_ms: 0.0, style_because: none, given: none, send: false })
         self.audio = bytes
         self.transcribe()
     }
@@ -1018,6 +1072,17 @@ impl Daemon {
             self.watchers.push(c)
             self.send(c, self.state_json())
             return
+        } else if cmd == "clean-for" {
+            // `clean-for APP PROFILE TEXT`, to clean up text the way APP's style says.
+            let rest = line.trim()[cmd.len()..].trim()
+            if let (app, tail) = rest.split_once(" ") {
+                if let (p, text) = tail.trim().split_once(" ") {
+                    self.clean_text(text.trim().copy(), p.copy(), c, app.copy())
+                    return
+                }
+            }
+            self.refuse(c, "clean-for takes an app, a profile and a text")
+            return
         } else if cmd == "file" or cmd == "clean" {
             // `file PROFILE PATH` and `clean PROFILE TEXT`, the path or text being the rest of
             // the line.
@@ -1026,7 +1091,7 @@ impl Daemon {
                 if cmd == "file" {
                     self.transcribe_file(tail.trim().copy(), p.copy(), c)
                 } else {
-                    self.clean_text(tail.trim().copy(), p.copy(), c)
+                    self.clean_text(tail.trim().copy(), p.copy(), c, String())
                 }
             } else {
                 self.refuse(c, "{cmd} takes a profile and a {if cmd == "file" { "path" } else { "text" }}")

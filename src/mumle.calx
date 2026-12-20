@@ -47,6 +47,8 @@ struct CleanArgs {
     text: List<String>
     /// The profile to use.
     profile: String = "default"
+    /// Write it the way this app's style says, by its window class.
+    app: String = ""
 }
 
 /// Adds a word to the word bank, or what it's heard as to one that's there.
@@ -265,7 +267,14 @@ fn main() {
                 eprintln("mumle: clean needs some text")
                 exit(1)
             }
-            ask("clean {c.profile} {text}")
+            if c.app.is_empty() {
+                ask("clean {c.profile} {text}")
+            } else if c.app.split_whitespace().len() != 1 {
+                eprintln("mumle: a window class has no spaces")
+                exit(1)
+            } else {
+                ask("clean-for {c.app} {c.profile} {text}")
+            }
         },
         Cmd.AddWord(w) => {
             let cfg = match load(path) {
