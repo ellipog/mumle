@@ -1,0 +1,8 @@
+# One word per line, spelled the way it should be typed. After `=`, what the speech model writes
+# instead, separated by commas: mumle swaps those before the cleanup model sees the text. The
+# cleanup model is given the whole list either way.
+Claude Code = cloud code, clod code
+Hyprland = hyper land
+Omarchy = oh marchy
+PipeWire = pipe wire
+llama.cpp

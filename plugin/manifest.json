@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "elliot.mumle",
+  "name": "mumle",
+  "version": "0.1.0",
+  "author": "elliot",
+  "license": "MIT",
+  "description": "Shows mumle's recording state, and the dictated text when there's no window to type it into.",
+  "kinds": ["service"],
+  "entryPoints": { "service": "Service.qml" }
+}

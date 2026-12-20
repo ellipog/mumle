@@ -1,0 +1,1159 @@
+import std.fs.{append_text, make_dir_all, read, read_text, write_text}
+import std.http.{Header, Request, get, post}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net, NetError, Waker}
+import std.process.{Child, Command, Status, Stdio, current_exe}
+import std.signal.{handle}
+import std.time.{Instant}
+import std.wave.{Wave}
+import config.{Config, Profile, state_dir}
+import keys.{Clip, copy_text, restore_clipboard, save_clipboard, shell_word, wtype}
+import caret.{Caret, caret}
+import text.{clip, take_lines}
+import words.{Entry}
+import cleanup
+import keys
+import stt
+import words
+
+/// The local socket the daemon listens on, `/tmp/calx-local-UID/mumle`.
+pub fn socket_name() -> String {
+    return "mumle"
+}
+
+const RATE: u32 = 16000
+
+/// A server from the config, as it runs.
+struct Running {
+    start: String
+    health: String
+    /// What it serves, as `PROFILE.SECTION`.
+    uses: List<String>
+    log: String
+    /// None while it's stopped for being unused.
+    child: Child?
+    /// When a dictation last needed it.
+    used: Instant
+    /// Whether it's been ready since it last started.
+    ready: bool
+    /// Whether it's been said that it's slow to be ready.
+    warned: bool
+    began: Instant
+    checking: Request?
+    checked: Instant
+}
+
+/// How long a server can take to be ready before mumle says so, and how long a dictation waits
+/// for one.
+const SLOW_SECONDS: f64 = 60.0
+const GIVE_UP_SECONDS: f64 = 180.0
+
+/// How long after a paste the clipboard goes back to what it held, for the window to have read
+/// the paste first.
+const CLIP_SECONDS: f64 = 0.6
+
+/// What one dictation has got to.
+struct Job {
+    profile: Profile
+    /// Where a `file` command's result goes, rather than being typed.
+    reply: Conn?
+    seconds: f64
+    heard: String
+    raw: String
+    stt_ms: f64
+    cleanup_ms: f64
+    sent: Instant
+    /// The text a `clean` command gave, to clean up in place of a recording.
+    given: String?
+    /// Whether to press the send key after typing the text.
+    send: bool
+}
+
+struct Daemon {
+    cfg: Config
+    net: Net
+    waker: Waker
+    watchers: List<Conn>
+    /// What each client has sent after its last whole line.
+    partial: LinkedMap<u32, List<u8>>
+    phase: String
+    job: Job?
+    loading_since: Instant
+    recorder: Child?
+    audio: List<u8>
+    rec_started: Instant
+    stop_at: Instant?
+    peak: f64
+    level_sent: Instant
+    /// The loudest level since the last one sent, so a short syllable still shows.
+    level_top: f64
+    /// Whether the send key is bound to `mumle send`, which it is for as long as a dictation runs.
+    bound: bool
+    request: Request?
+    entries: List<Entry>
+    servers: List<Running>
+    typers: List<Child>
+    /// The clipboard from before a paste, put back once the window has read the paste.
+    saved_clip: Clip?
+    clip_taken: Instant
+    /// A window that got a paste with no field focused, to press the send key in if it's taken
+    /// the paste into a field.
+    send_in: String?
+    pasted_at: Instant
+    last: Json
+    quit: bool
+}
+
+/// Whether `profile` uses `s` for one of `sections`.
+fn serves(s: Running, profile: String, sections: List<String>) -> bool {
+    return sections.any(|sec| s.uses.contains("{profile}.{sec}"))
+}
+
+fn now() -> Instant {
+    return unsafe { Instant.now() }
+}
+
+fn obj(pairs: List<(String, Json)>) -> Json {
+    var m: LinkedMap<String, Json> = LinkedMap()
+    for (k, v) in pairs {
+        m.insert(k.copy(), v.copy())
+    }
+    return Json.Object(m)
+}
+
+fn js(s: String) -> Json {
+    return Json.Str(s.copy())
+}
+
+fn num(x: f64) -> Json {
+    return Json.Float(f64.nearest(i64.saturate(x * 1000.0)) / 1000.0)
+}
+
+/// The loudness of 16-bit little-endian samples, from 0 to 1: their RMS against full scale,
+/// on a curve that makes speech show.
+fn level(bytes: List<u8>) -> f64 {
+    var sum = 0.0
+    var n = 0usize
+    var i = 0usize
+    while i + 1 < bytes.len() {
+        let v = i32(bytes[i]) | (i32(bytes[i + 1]) << 8)
+        let s = if v >= 32768 { v - 65536 } else { v }
+        let f = f64(s) / 32768.0
+        sum += f * f
+        n += 1
+        i += 2
+    }
+    if n == 0 {
+        return 0.0
+    }
+    let rms = (sum / f64.nearest(n)).sqrt()
+    return (rms * 6.0).min(1.0).sqrt()
+}
+
+impl Daemon {
+    fn send(self, c: Conn, j: Json) {
+        self.net.write(c, "{j}\n".to_bytes())
+    }
+
+    fn broadcast(self, j: Json) {
+        let line = "{j}\n".to_bytes()
+        for c in self.watchers {
+            self.net.write(c, line.copy())
+        }
+    }
+
+    fn state_json(self) -> Json {
+        var pairs: List<(String, Json)> = [(String("event"), js("state")), (String("state"), js(self.phase))]
+        if let j = self.job {
+            pairs.push((String("profile"), js(j.profile.name)))
+        }
+        let ready = self.ready()
+        pairs.push((String("ready"), Json.Bool(ready)))
+        return obj(pairs)
+    }
+
+    fn set_phase(mut self, phase: String) {
+        self.phase = phase.copy()
+        if phase == "idle" {
+            self.unbind_send()
+        }
+        self.broadcast(self.state_json())
+    }
+
+    // The send key.
+
+    /// Binds the send key to `mumle send` for the dictation that's starting.
+    fn bind_send(mut self) {
+        if self.cfg.send_key.is_empty() or self.bound {
+            return
+        }
+        let exe = current_exe()
+        let mumle = if exe.is_empty() { String("mumle") } else { shell_word(exe) }
+        self.bound = keys.bind(self.cfg.send_key, "{mumle} send", "Stop dictation and send")
+    }
+
+    /// Gives the send key back to the windows.
+    fn unbind_send(mut self) {
+        if self.bound {
+            self.bound = false
+            _ = keys.unbind(self.cfg.send_key)
+        }
+    }
+
+    /// Stops the dictation, or marks one that's past recording, to press the send key after its
+    /// text. With no dictation the key was pressed for a window, which gets it.
+    fn send_after(mut self, c: Conn) {
+        if let taken = self.job.take() {
+            var j = taken
+            let typed = j.reply == none
+            j.send = typed
+            self.job = some(j)
+            if typed {
+                if self.phase == "recording" {
+                    self.stop(c)
+                } else {
+                    self.send(c, self.state_json())
+                }
+                return
+            }
+        }
+        // Left bound by a daemon that didn't get to give it back.
+        _ = keys.unbind(self.cfg.send_key)
+        self.bound = false
+        match wtype("", [], self.cfg.send_key, 0).spawn() {
+            ok(t) => self.typers.push(t),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+        self.send(c, self.state_json())
+    }
+
+    fn error(self, message: String) {
+        eprintln("mumle: {message}")
+        self.broadcast(obj([(String("event"), js("error")), (String("message"), js(message))]))
+    }
+
+    // Servers.
+
+    /// Sets up the servers in the config. With `idle_minutes` they start when a dictation needs
+    /// them, which they're quick enough for while it records; with 0 they start now and keep
+    /// running.
+    fn start_servers(mut self) ! Error {
+        let dir = state_dir()
+        try make_dir_all(dir)
+        for (i, s) in self.cfg.servers.enumerate() {
+            let log = "{dir}/server-{i + 1}.log"
+            // A new log each run; a server started again within the run adds to it.
+            try write_text(log, "")
+            self.servers.push(Running { start: s.start.copy(), health: s.health.copy(), uses: s.uses.copy(), log: log, child: none, used: now(), ready: false, warned: false, began: now(), checking: none, checked: now() })
+        }
+        if self.cfg.idle_minutes == 0 {
+            for i in 0usize..self.servers.len() {
+                try self.run_server(i)
+            }
+        }
+    }
+
+    fn run_server(mut self, i: usize) ! Error {
+        let child = try spawn_server(self.servers[i].start, self.servers[i].log, self.waker)
+        println("mumle: started {self.servers[i].start}")
+        self.servers[i].child = some(child)
+        self.servers[i].ready = false
+        self.servers[i].warned = false
+        self.servers[i].began = now()
+        self.servers[i].checking = none
+        self.servers[i].used = now()
+    }
+
+    /// Starts the servers the profile uses for these sections that aren't running. False when one
+    /// can't start.
+    fn wake_servers(mut self, profile: String, sections: List<String>) -> bool {
+        for i in 0usize..self.servers.len() {
+            if not serves(self.servers[i], profile, sections) {
+                continue
+            }
+            self.servers[i].used = now()
+            if self.servers[i].child != none {
+                continue
+            }
+            match self.run_server(i) {
+                ok => {},
+                err(e) => {
+                    self.error("{e}")
+                    return false
+                },
+            }
+        }
+        return true
+    }
+
+    /// Stops the servers that no dictation has needed for `idle_minutes`, to free the GPU.
+    fn rest_servers(mut self) {
+        if self.cfg.idle_minutes <= 0 {
+            return
+        }
+        let idle = f64.nearest(self.cfg.idle_minutes) * 60.0
+        var profile = String()
+        if let j = self.job {
+            profile = j.profile.name.copy()
+        }
+        for i in 0usize..self.servers.len() {
+            if self.servers[i].child == none {
+                continue
+            }
+            if not profile.is_empty() and serves(self.servers[i], profile, ["stt", "cleanup"]) {
+                self.servers[i].used = now()
+                continue
+            }
+            if now().secs_since(self.servers[i].used) < idle {
+                continue
+            }
+            if let child = self.servers[i].child {
+                child.stop()
+                if child.wait_timeout(5000) == none {
+                    child.kill_tree()
+                }
+            }
+            self.servers[i].child = none
+            self.servers[i].ready = false
+            self.servers[i].checking = none
+            println("mumle: stopped {self.servers[i].start}, unused for {self.cfg.idle_minutes} min")
+        }
+    }
+
+    /// Asks each server that isn't ready yet whether it is, and restarts one that has ended after
+    /// it was ready. One that ends before it's ready would only end again, so mumle stops.
+    fn tend_servers(mut self) {
+        for i in 0usize..self.servers.len() {
+            var ended: Status? = none
+            if let child = self.servers[i].child {
+                ended = child.try_wait()
+            } else {
+                continue
+            }
+            if let st = ended {
+                let ran = now().secs_since(self.servers[i].began)
+                let start = self.servers[i].start.copy()
+                let log = self.servers[i].log.copy()
+                if ran < 15.0 or not self.servers[i].ready {
+                    self.error("the server `{start}` ended ({st}) after {ran:.0} s; see {log}")
+                    self.quit = true
+                    return
+                }
+                self.error("the server `{start}` ended ({st}); starting it again")
+                match spawn_server(start, log, self.waker) {
+                    ok(c) => {
+                        self.servers[i].child = some(c)
+                        self.servers[i].ready = false
+                        self.servers[i].warned = false
+                        self.servers[i].began = now()
+                        self.servers[i].checking = none
+                    },
+                    err(e) => {
+                        self.error("{e}")
+                        self.quit = true
+                        return
+                    },
+                }
+            }
+            if self.servers[i].ready {
+                continue
+            }
+            if let taken = self.servers[i].checking.take() {
+                var r = taken
+                if not r.done() {
+                    self.servers[i].checking = some(r)
+                    continue
+                }
+                match r.wait() {
+                    ok(resp) => {
+                        if resp.status == 200 {
+                            self.servers[i].ready = true
+                            println("mumle: ready: {self.servers[i].start}")
+                            let st = self.state_json()
+                            self.broadcast(st)
+                            continue
+                        }
+                    },
+                    err(_) => {},
+                }
+                self.servers[i].checked = now()
+            }
+            if not self.servers[i].warned and now().secs_since(self.servers[i].began) >= SLOW_SECONDS {
+                self.servers[i].warned = true
+                let start = self.servers[i].start.copy()
+                let health = self.servers[i].health.copy()
+                let log = self.servers[i].log.copy()
+                self.error("the server `{start}` isn't ready after {SLOW_SECONDS:.0} s; is {health} its health URL? See {log}")
+            }
+            if now().secs_since(self.servers[i].checked) >= 0.25 {
+                let r = get(self.servers[i].health.copy(), [], 2000, 1 << 16)
+                r.wake_on(self.waker)
+                self.servers[i].checking = some(r)
+                self.servers[i].checked = now()
+            }
+        }
+    }
+
+    /// Whether the running servers are ready. Stopped ones start when they're needed.
+    fn ready(self) -> bool {
+        return self.servers.all(|s| s.ready or s.child == none)
+    }
+
+    /// Whether the servers the profile uses for these sections are ready.
+    fn ready_for(self, profile: String, sections: List<String>) -> bool {
+        return self.servers.all(|s| s.ready or not serves(s, profile, sections))
+    }
+
+    fn stop_servers(self) {
+        for s in self.servers {
+            if let child = s.child {
+                child.stop()
+            }
+        }
+        for s in self.servers {
+            if let child = s.child {
+                if child.wait_timeout(5000) == none {
+                    child.kill_tree()
+                }
+            }
+        }
+    }
+
+    // Recording.
+
+    /// Tells the client and the watchers why it can't record, since a hotkey's client has
+    /// nowhere to show it.
+    fn refuse_start(self, c: Conn, message: String) {
+        self.error(message)
+        self.send(c, obj([(String("event"), js("error")), (String("message"), js(message))]))
+    }
+
+    fn start(mut self, profile_name: String, c: Conn) {
+        if self.phase != "idle" {
+            self.send(c, self.state_json())
+            return
+        }
+        let profile = match self.cfg.profile(profile_name) {
+            some(p) => p,
+            none => {
+                self.refuse_start(c, "there's no profile called {profile_name}")
+                return
+            },
+        }
+        // They load while it records.
+        if not self.wake_servers(profile.name, ["stt", "cleanup"]) {
+            self.refuse_start(c, "can't start the servers for {profile.name}")
+            return
+        }
+        var args: List<String> = ["--raw", "--rate", "{RATE}", "--channels", "1", "--format", "s16", "--latency", "20ms"]
+        if not self.cfg.mic.is_empty() {
+            args.push("--target")
+            args.push(self.cfg.mic.copy())
+        }
+        args.push("-")
+        match Command.new("pw-record").args(args).stdout(Stdio.Pipe).stderr(Stdio.Null).own_group().ends_with_this().spawn() {
+            ok(child) => {
+                child.wake_on(self.waker)
+                self.recorder = some(child)
+            },
+            err(e) => {
+                self.refuse_start(c, "can't start pw-record: {e}")
+                return
+            },
+        }
+        self.audio = []
+        self.peak = 0.0
+        self.level_top = 0.0
+        self.rec_started = now()
+        self.stop_at = none
+        self.job = some(Job { profile: profile, reply: none, seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: none, send: false })
+        self.set_phase("recording")
+        self.send(c, self.state_json())
+        self.bind_send()
+    }
+
+    fn stop(mut self, c: Conn) {
+        if self.phase == "recording" and self.stop_at == none {
+            // A little more, so the last word isn't cut off as the key comes up.
+            self.stop_at = some(now())
+        }
+        self.send(c, self.state_json())
+    }
+
+    /// Takes what the recorder has written, and gives whether it has ended.
+    fn take_audio(mut self) -> bool {
+        let r = self.recorder.take() else return true
+        let chunk = r.read(0)
+        let ended = r.try_wait() != none
+        self.recorder = some(r)
+        if chunk.is_empty() {
+            return ended
+        }
+        let l = level(chunk)
+        self.peak = self.peak.max(l)
+        self.level_top = self.level_top.max(l)
+        self.audio.extend(chunk)
+        if now().secs_since(self.level_sent) >= 0.05 {
+            self.level_sent = now()
+            self.broadcast(obj([(String("event"), js("level")), (String("level"), num(self.level_top))]))
+            self.level_top = 0.0
+        }
+        return ended
+    }
+
+    fn end_recording(mut self) -> List<u8> {
+        if let taken = self.recorder.take() {
+            var r = taken
+            r.stop()
+            if r.wait_timeout(1000) == none {
+                r.kill_tree()
+            }
+            let out = r.wait()
+            self.audio.extend(out.stdout)
+        }
+        self.stop_at = none
+        let a = self.audio.copy()
+        self.audio = []
+        return a
+    }
+
+    fn cancel(mut self) {
+        if self.phase == "recording" {
+            _ = self.end_recording()
+        }
+        self.request = none
+        // A `file` or `clean` client is waiting for an answer.
+        if let j = self.job {
+            if let c = j.reply {
+                self.refuse(c, "cancelled")
+            }
+        }
+        self.job = none
+        self.audio = []
+        self.set_phase("idle")
+    }
+
+    fn tend_recording(mut self) {
+        if self.phase != "recording" {
+            return
+        }
+        let ended = self.take_audio()
+        let secs = now().secs_since(self.rec_started)
+        var done = false
+        if let at = self.stop_at {
+            done = now().secs_since(at) >= 0.15
+        }
+        if secs >= f64.nearest(self.cfg.max_seconds) {
+            done = true
+        }
+        let broke = ended and not done
+        if not done and not broke {
+            return
+        }
+        let audio = self.end_recording()
+        let seconds = f64.nearest(audio.len() / 2) / f64(RATE)
+        let empty = seconds < 0.3 or self.peak < 0.05
+        if broke {
+            let mic = if self.cfg.mic.is_empty() { String("the default source") } else { self.cfg.mic.copy() }
+            let message = "pw-record ended while recording; is the microphone ({mic}) there?"
+            if empty {
+                // The error is what to show, not "nothing heard".
+                self.fail_job(message)
+                return
+            }
+            self.error(message)
+        }
+        if empty {
+            self.finish_empty("nothing was said")
+            return
+        }
+        if let taken = self.job.take() {
+            var job = taken
+            job.seconds = seconds
+            self.job = some(job)
+        }
+        self.audio = Wave.new(1, RATE, 2, audio).encode()
+        self.transcribe()
+    }
+
+    // Transcribing and cleaning up.
+
+    fn transcribe(mut self) {
+        let job = self.job.copy() else {
+            return
+        }
+        let sections: List<String> = if job.given == none { ["stt", "cleanup"] } else { ["cleanup"] }
+        if not self.ready_for(job.profile.name, sections) {
+            if not self.wake_servers(job.profile.name, sections) {
+                self.fail_job("can't start the servers for {job.profile.name}")
+                return
+            }
+            if self.phase != "loading" {
+                self.loading_since = now()
+                self.set_phase("loading")
+            }
+            return
+        }
+        self.entries = words.load(self.cfg.words)
+        if let text = job.given {
+            self.clean_up(text)
+            return
+        }
+        let r = stt.send(job.profile.stt, self.audio, words.for_stt(self.entries))
+        r.wake_on(self.waker)
+        self.request = some(r)
+        var j = job.copy()
+        j.sent = now()
+        self.job = some(j)
+        self.audio = []
+        self.set_phase("transcribing")
+    }
+
+    fn tend_request(mut self) {
+        if self.phase == "loading" {
+            if now().secs_since(self.loading_since) >= GIVE_UP_SECONDS {
+                var name = String()
+                if let j = self.job {
+                    name = j.profile.name.copy()
+                }
+                var waiting: List<String> = []
+                for s in self.servers {
+                    if not s.ready and serves(s, name, ["stt", "cleanup"]) {
+                        waiting.push("`{s.start}` (see {s.log})")
+                    }
+                }
+                self.fail_job("gave up after {GIVE_UP_SECONDS:.0} s waiting for {waiting.join(", ")}")
+                return
+            }
+            self.transcribe()
+            return
+        }
+        var r = self.request.take() else return
+        if not r.done() {
+            self.request = some(r)
+            return
+        }
+        let current = self.job.copy() else {
+            return
+        }
+        var job = current
+        let ms = now().secs_since(job.sent) * 1000.0
+        if self.phase == "transcribing" {
+            job.stt_ms = ms
+            let heard = match r.wait() {
+                ok(resp) => {
+                    let body = String.from_utf8(resp.body) ?? String()
+                    if resp.status != 200 {
+                        self.job = some(job)
+                        self.fail_job("the speech-to-text server answered {resp.status}: {clip(body, 300)}")
+                        return
+                    }
+                    match stt.text_of(body) {
+                        ok(t) => t,
+                        err(e) => {
+                            self.job = some(job)
+                            self.fail_job("{e}")
+                            return
+                        },
+                    }
+                },
+                err(e) => {
+                    let message = "can't reach the speech-to-text server at {job.profile.stt.url}: {e}"
+                    self.job = some(job)
+                    self.fail_job(message)
+                    return
+                },
+            }
+            self.job = some(job)
+            self.clean_up(heard)
+            return
+        }
+        // Cleaning.
+        job.cleanup_ms = ms
+        let raw = job.raw.copy()
+        self.job = some(job)
+        match r.wait() {
+            ok(resp) => {
+                let body = String.from_utf8(resp.body) ?? String()
+                if resp.status != 200 {
+                    self.error("the cleanup server answered {resp.status}: {clip(body, 300)}")
+                    self.deliver(raw, some("cleanup failed"))
+                    return
+                }
+                match cleanup.response(body) {
+                    ok((out, finish)) => {
+                        let terms = self.entries.map(|e| e.word.copy())
+                        if let why = cleanup.reject(raw, out, finish) {
+                            self.deliver(raw, some(why))
+                        } else if let term = cleanup.swapped_in(raw, out, terms) {
+                            self.deliver(raw, some("put in {term}"))
+                        } else {
+                            let clean = words.replace(out, self.entries)
+                            self.deliver(clean, none)
+                        }
+                    },
+                    err(e) => {
+                        self.error("can't read the cleanup answer: {e}")
+                        self.deliver(raw, some("cleanup failed"))
+                    },
+                }
+            },
+            err(e) => {
+                let why = if "{e}".contains("time") { String("cleanup took too long") } else { String("cleanup failed") }
+                self.error("{why}: {e}")
+                self.deliver(raw, some(why))
+            },
+        }
+    }
+
+    /// Applies the word bank to what the STT heard, then sends it to the cleanup model.
+    fn clean_up(mut self, heard: String) {
+        var job = self.job.take() else return
+        job.heard = heard.copy()
+        job.raw = words.replace(heard, self.entries)
+        if job.raw.is_empty() or cleanup.only_filler(job.raw) {
+            self.job = some(job)
+            self.finish_empty("nothing was heard")
+            return
+        }
+        if not job.profile.cleanup.enabled {
+            let raw = job.raw.copy()
+            self.job = some(job)
+            self.deliver(raw, none)
+            return
+        }
+        let prompt = match load_prompt(job.profile.cleanup.prompt) {
+            ok(p) => p,
+            err(e) => {
+                let raw = job.raw.copy()
+                self.job = some(job)
+                self.error("{e}")
+                self.deliver(raw, some("no prompt"))
+                return
+            },
+        }
+        let examples = if job.profile.cleanup.examples { cleanup.default_examples() } else { [] }
+        let body = cleanup.request(prompt, words.for_prompt(self.entries), examples, job.raw, job.profile.cleanup.model, job.profile.cleanup.options)
+        var headers: List<Header> = [Header { name: "Content-Type", value: "application/json" }]
+        if not job.profile.cleanup.api_key.is_empty() {
+            headers.push(Header { name: "Authorization", value: "Bearer {job.profile.cleanup.api_key}" })
+        }
+        let wait_ms = cleanup.timeout_ms(job.profile.cleanup.timeout_ms, job.profile.cleanup.timeout_ms_per_char, job.raw)
+        let next = post(job.profile.cleanup.url.copy(), headers, body.to_bytes(), wait_ms, 1 << 20)
+        next.wake_on(self.waker)
+        self.request = some(next)
+        job.sent = now()
+        self.job = some(job)
+        self.set_phase("cleaning")
+    }
+
+    fn fail_job(mut self, message: String) {
+        self.error(message)
+        if let j = self.job {
+            if let c = j.reply {
+                self.send(c, obj([(String("event"), js("error")), (String("message"), js(message))]))
+                self.net.close(c)
+            }
+        }
+        self.job = none
+        self.set_phase("idle")
+    }
+
+    fn finish_empty(mut self, why: String) {
+        let ev = obj([(String("event"), js("empty")), (String("why"), js(why))])
+        self.broadcast(ev.copy())
+        if let j = self.job {
+            if let c = j.reply {
+                self.send(c, ev)
+                self.net.close(c)
+            }
+        }
+        self.job = none
+        self.set_phase("idle")
+    }
+
+    /// Types the text, pastes it, or shows it on a card, and records it.
+    fn deliver(mut self, text: String, rejected: String?) {
+        let job = self.job.copy() else {
+            return
+        }
+        var how = job.profile.output.copy()
+        var window = String()
+        if job.reply != none {
+            how = String("reply")
+        } else if how != "card" {
+            window = active_window()
+            if window.is_empty() {
+                how = String("card")
+            }
+        }
+        // Keys pressed with no text field focused can do anything in a window, so the text goes on
+        // the card then, unless the window takes a paste into its message box anyway.
+        var no_field = false
+        if how == "type" or how == "paste" {
+            if caret(window) == Caret.NoField {
+                no_field = true
+                how = if self.cfg.paste_anywhere.contains(window) { String("paste") } else { String("card") }
+            }
+        }
+        // Before typing, or wtype's own press of the send key would run `mumle send`.
+        self.unbind_send()
+        let then_key = if job.send { self.cfg.send_key.copy() } else { String() }
+        // A line break typed or pasted presses Enter, which in a terminal or a chat runs or sends
+        // the first line, so what goes into a window is one line.
+        if how == "type" {
+            self.type_text(text.split_whitespace().join(" "), then_key)
+        } else if how == "paste" and no_field {
+            // The send key waits to see that the paste went into a field.
+            self.paste_text(text.split_whitespace().join(" "), window, String())
+            if not then_key.is_empty() {
+                self.send_in = some(window.copy())
+                self.pasted_at = now()
+            }
+        } else if how == "paste" {
+            self.paste_text(text.split_whitespace().join(" "), window, then_key)
+        }
+        var pairs: List<(String, Json)> = [
+            (String("event"), js("result")),
+            (String("text"), js(text)),
+            (String("heard"), js(job.heard)),
+            (String("output"), js(how)),
+            (String("profile"), js(job.profile.name)),
+            (String("seconds"), num(job.seconds)),
+            (String("stt_ms"), num(job.stt_ms)),
+            (String("cleanup_ms"), num(job.cleanup_ms)),
+        ]
+        if let why = rejected {
+            pairs.push((String("raw_because"), js(why)))
+        }
+        if no_field {
+            pairs.push((String("no_field"), Json.Bool(true)))
+        }
+        if not then_key.is_empty() and (how == "type" or how == "paste") and not no_field {
+            pairs.push((String("sent"), Json.Bool(true)))
+        }
+        let ev = obj(pairs)
+        self.last = ev.copy()
+        self.broadcast(ev.copy())
+        if let c = job.reply {
+            self.send(c, ev.copy())
+            self.net.close(c)
+        }
+        if self.cfg.history {
+            match append_text("{state_dir()}/history.jsonl", "{ev}\n") {
+                ok => {},
+                err(e) => self.error("can't write the history: {e}"),
+            }
+        }
+        self.job = none
+        self.set_phase("idle")
+    }
+
+    /// Types the text, and then presses `then_key` unless it's empty.
+    fn type_text(mut self, text: String, then_key: String) {
+        match wtype(text, [], then_key, 50).spawn() {
+            ok(c) => self.typers.push(c),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+    }
+
+    /// Pastes the text, and then presses `then_key` unless it's empty. The clipboard goes back to
+    /// what it held once the window has read it.
+    fn paste_text(mut self, text: String, window: String, then_key: String) {
+        // With a paste of mumle's own still on the clipboard, what to put back is saved already.
+        if self.saved_clip == none {
+            self.saved_clip = save_clipboard()
+        }
+        self.clip_taken = now()
+        if not copy_text(text) {
+            self.error("can't put the text on the clipboard with wl-copy")
+            return
+        }
+        let terminal = self.cfg.terminals.any(|t| t == window)
+        let chord: List<String> = if terminal { ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] } else { ["-M", "ctrl", "-k", "v", "-m", "ctrl"] }
+        // The window reads the clipboard after Ctrl+V, so the send key waits a little longer.
+        match wtype("", chord, then_key, 150).spawn() {
+            ok(c) => self.typers.push(c),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+    }
+
+    /// Puts the clipboard back after a paste, and presses the send key after a paste into a window
+    /// that had no field focused, once the paste has put one in focus.
+    fn tend_paste(mut self) {
+        if self.saved_clip != none and now().secs_since(self.clip_taken) >= CLIP_SECONDS {
+            self.put_clipboard_back()
+        }
+        if self.send_in == none or now().secs_since(self.pasted_at) < 0.25 {
+            return
+        }
+        let window = self.send_in.take() ?? String()
+        if active_window() != window or caret(window) != Caret.Field {
+            eprintln("mumle: the paste didn't put a text field in focus, so the send key stays unpressed")
+            return
+        }
+        match wtype("", [], self.cfg.send_key, 0).spawn() {
+            ok(t) => self.typers.push(t),
+            err(e) => self.error("can't run wtype: {e}"),
+        }
+    }
+
+    fn put_clipboard_back(mut self) {
+        if let saved = self.saved_clip.take() {
+            if not restore_clipboard(saved) {
+                self.error("can't put the clipboard back with wl-copy")
+            }
+        }
+    }
+
+    fn reap(mut self) {
+        var left: List<Child> = []
+        for t in self.typers {
+            if t.try_wait() == none {
+                left.push(t)
+            }
+        }
+        self.typers = left
+    }
+
+    // Clients.
+
+    /// Answers an error and closes the connection.
+    fn refuse(self, c: Conn, message: String) {
+        self.send(c, obj([(String("event"), js("error")), (String("message"), js(message))]))
+        self.net.close(c)
+    }
+
+    /// The profile for a `file` or `clean` job, or none after refusing it.
+    fn profile_for(self, profile_name: String, c: Conn) -> Profile? {
+        if self.phase != "idle" {
+            self.refuse(c, "busy: {self.phase}")
+            return none
+        }
+        if let p = self.cfg.profile(profile_name) {
+            return some(p)
+        }
+        self.refuse(c, "there's no profile called {profile_name}")
+        return none
+    }
+
+    /// Runs the word bank and cleanup on typed text, as if the STT had heard it.
+    fn clean_text(mut self, text: String, profile_name: String, c: Conn) {
+        let profile = self.profile_for(profile_name, c) else return
+        self.job = some(Job { profile: profile, reply: some(c), seconds: 0.0, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: some(text.copy()), send: false })
+        self.transcribe()
+    }
+
+    fn transcribe_file(mut self, path: String, profile_name: String, c: Conn) {
+        let profile = self.profile_for(profile_name, c) else return
+        let bytes = match read(path) {
+            ok(b) => b,
+            err(e) => {
+                self.send(c, obj([(String("event"), js("error")), (String("message"), js("can't read {path}: {e}"))]))
+                self.net.close(c)
+                return
+            },
+        }
+        let seconds = match Wave.decode(bytes.copy()) {
+            ok(w) => w.duration(),
+            err(e) => {
+                self.send(c, obj([(String("event"), js("error")), (String("message"), js("{path} isn't a WAV file: {e}"))]))
+                self.net.close(c)
+                return
+            },
+        }
+        self.job = some(Job { profile: profile, reply: some(c), seconds: seconds, heard: String(), raw: String(), stt_ms: 0.0, cleanup_ms: 0.0, sent: now(), given: none, send: false })
+        self.audio = bytes
+        self.transcribe()
+    }
+
+    fn command(mut self, c: Conn, line: String) {
+        let parts = line.split_whitespace()
+        if parts.is_empty() {
+            return
+        }
+        let arg = if parts.len() > 1 { parts[1].copy() } else { String() }
+        let cmd = parts[0].copy()
+        if cmd == "start" {
+            self.start(arg, c)
+        } else if cmd == "stop" {
+            self.stop(c)
+        } else if cmd == "toggle" {
+            if self.phase == "recording" {
+                self.stop(c)
+            } else {
+                self.start(arg, c)
+            }
+        } else if cmd == "send" {
+            self.send_after(c)
+        } else if cmd == "cancel" {
+            self.cancel()
+            self.send(c, self.state_json())
+        } else if cmd == "status" {
+            self.send(c, self.state_json())
+        } else if cmd == "last" {
+            self.send(c, self.last.copy())
+        } else if cmd == "watch" {
+            self.watchers.push(c)
+            self.send(c, self.state_json())
+            return
+        } else if cmd == "file" or cmd == "clean" {
+            // `file PROFILE PATH` and `clean PROFILE TEXT`, the path or text being the rest of
+            // the line.
+            let rest = line.trim()[cmd.len()..].trim()
+            if let (p, tail) = rest.split_once(" ") {
+                if cmd == "file" {
+                    self.transcribe_file(tail.trim().copy(), p.copy(), c)
+                } else {
+                    self.clean_text(tail.trim().copy(), p.copy(), c)
+                }
+            } else {
+                self.refuse(c, "{cmd} takes a profile and a {if cmd == "file" { "path" } else { "text" }}")
+            }
+            return
+        } else if cmd == "quit" {
+            self.quit = true
+            self.send(c, obj([(String("event"), js("quit"))]))
+        } else {
+            self.send(c, obj([(String("event"), js("error")), (String("message"), js("`{cmd}` isn't a command"))]))
+        }
+        self.net.close(c)
+    }
+
+    fn received(mut self, c: Conn) {
+        var buf: List<u8> = self.partial.remove(c.id()) ?? []
+        _ = self.net.read(c, mut buf)
+        for line in take_lines(mut buf) {
+            self.command(c, line.trim().copy())
+        }
+        self.partial.insert(c.id(), buf)
+    }
+
+    fn closed(mut self, c: Conn) {
+        _ = self.partial.remove(c.id())
+        var left: List<Conn> = []
+        for w in self.watchers {
+            if w != c {
+                left.push(w)
+            }
+        }
+        self.watchers = left
+    }
+
+    fn poll_timeout(self) -> i64 {
+        if self.phase == "recording" {
+            return 20
+        }
+        if self.saved_clip != none or self.send_in != none {
+            return 50
+        }
+        if not self.ready() {
+            return 250
+        }
+        return 1000
+    }
+}
+
+fn spawn_server(start: String, log: String, waker: Waker) -> Child ! Error {
+    let child = try Command.new("sh").args(["-c", start.copy()]).stdin(Stdio.Null).stdout(Stdio.Append(log.copy())).stderr(Stdio.Stdout).own_group().ends_with_this().spawn()
+    child.wake_on(waker)
+    return child
+}
+
+fn load_prompt(path: String) -> String ! Error {
+    if path.is_empty() {
+        return cleanup.default_prompt()
+    }
+    match read_text(path) {
+        ok(t) => return (t ?? String()).trim().copy(),
+        err(e) => fail Error.new("can't read the prompt {path}: {e}"),
+    }
+}
+
+/// The focused window's class, or empty when no window has focus.
+fn active_window() -> String {
+    match Command.new("hyprctl").args(["activewindow", "-j"]).output() {
+        ok(out) => {
+            let text = String.from_utf8(out.stdout) ?? String()
+            match parse(text) {
+                ok(j) => {
+                    if j.get("address") == none {
+                        return String()
+                    }
+                    return (j.get("class")?.as_str() ?? "window").copy()
+                },
+                err(_) => return String(),
+            }
+        },
+        err(_) => return String("window"),
+    }
+}
+
+/// Runs the daemon until it's asked to quit or gets a signal.
+pub fn serve(cfg: own Config) ! Error {
+    let net = try Net.new()
+    match net.listen_local(socket_name()) {
+        ok => {},
+        err(NetError.AddressInUse) => fail Error.new("mumle is running already"),
+        err(e) => fail Error.new("can't listen on the socket {socket_name()}: {e}"),
+    }
+    handle()
+    try net.wake_on_signal()
+    let waker = try net.waker()
+    var d = Daemon {
+        cfg: cfg,
+        net: net,
+        waker: waker,
+        watchers: [],
+        partial: LinkedMap(),
+        phase: "idle",
+        job: none,
+        recorder: none,
+        audio: [],
+        rec_started: now(),
+        stop_at: none,
+        peak: 0.0,
+        loading_since: now(),
+        level_sent: now(),
+        level_top: 0.0,
+        bound: false,
+        request: none,
+        entries: [],
+        servers: [],
+        typers: [],
+        saved_clip: none,
+        clip_taken: now(),
+        send_in: none,
+        pasted_at: now(),
+        last: obj([(String("event"), js("result")), (String("text"), js(""))]),
+        quit: false,
+    }
+    try d.start_servers()
+    println("mumle: listening")
+    var events = List<Event>()
+    while not d.quit {
+        d.net.poll(d.poll_timeout(), mut events)
+        for e in events {
+            match e {
+                Accepted(_) => {},
+                Received(c) => d.received(c),
+                Closed(c) => d.closed(c),
+                _ => {},
+            }
+        }
+        if d.net.signalled() {
+            break
+        }
+        d.tend_servers()
+        d.rest_servers()
+        d.tend_recording()
+        d.tend_request()
+        d.reap()
+        d.tend_paste()
+    }
+    println("mumle: stopping")
+    d.cancel()
+    d.put_clipboard_back()
+    d.stop_servers()
+    _ = d.net.drain(1000)
+}

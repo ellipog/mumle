@@ -1,0 +1,52 @@
+#!/bin/bash
+
+# omarchy:summary=Record dictation using mumle
+# omarchy:args=<start|stop|toggle> [profile]
+
+# Starts mumle's daemon when it isn't running. It records while the models load and transcribes
+# once they're ready, so the first press after login only takes longer to finish.
+
+state="${XDG_STATE_HOME:-$HOME/.local/state}/mumle"
+
+running() {
+  mumle status >/dev/null 2>&1
+}
+
+failed() {
+  echo "$1" >&2
+  omarchy-notification-send -u critical "mumle" "$1" >/dev/null 2>&1 || true
+  exit 1
+}
+
+serve() {
+  running && return 0
+  mkdir -p "$state" || failed "Can't make $state"
+  # One daemon even when keys come quickly; the daemon mustn't keep the lock open.
+  exec 8> "$state/serve.lock"
+  flock -w 5 8 || failed "mumle is busy starting"
+  if ! running; then
+    setsid -f mumle serve > "$state/daemon.log" 2>&1 < /dev/null 8>&-
+    for _ in {1..40}; do
+      running && break
+      sleep 0.05
+    done
+  fi
+  exec 8>&-
+  running || failed "mumle didn't start; see $state/daemon.log"
+}
+
+case "${1:-}" in
+  start|toggle)
+    serve
+    mumle "$1" ${2:+"$2"} > /dev/null
+    ;;
+  stop)
+    if running; then
+      mumle stop > /dev/null
+    fi
+    ;;
+  *)
+    echo "Usage: omarchy-dictation-mumle <start|stop|toggle> [profile]" >&2
+    exit 1
+    ;;
+esac

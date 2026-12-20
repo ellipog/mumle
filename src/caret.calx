@@ -1,0 +1,64 @@
+import std.json.{parse}
+import std.process.{Command, Stdio}
+
+/// Whether the focused window has a text field to type into, as fcitx5 sees it.
+pub enum Caret {
+    /// A text field has focus.
+    Field
+    /// The window takes text, but none of its fields has focus.
+    NoField
+    /// fcitx5 isn't running or doesn't know the window, so mumle can't tell.
+    Unknown
+}
+
+/// Asks fcitx5 whether a text field has focus, in the window of class `window`.
+pub fn caret(window: String) -> Caret {
+    let args: List<String> = ["--user", "--json=short", "call", "org.fcitx.Fcitx5", "/controller", "org.fcitx.Fcitx.Controller1", "DebugInfo"]
+    match Command.new("busctl").args(args).stdin(Stdio.Null).output() {
+        ok(out) => {
+            if not out.status.success() {
+                return Caret.Unknown
+            }
+            let text = String.from_utf8(out.stdout) ?? String()
+            match parse(text) {
+                ok(j) => {
+                    let info = j.get("data")?.at(0)?.as_str() ?? ""
+                    return read_debug_info(info, window)
+                },
+                err(_) => return Caret.Unknown,
+            }
+        },
+        err(_) => return Caret.Unknown,
+    }
+}
+
+/// Reads fcitx5's DebugInfo, which has a line for each input context such as
+/// `IC [id] program:discord frontend:wayland_v2 cap:72 focus:0`.
+fn read_debug_info(info: String, window: String) -> Caret {
+    var known = false
+    for line in info.lines() {
+        let words = line.split_whitespace()
+        if words.is_empty() or words[0] != "IC" {
+            continue
+        }
+        if words.contains("focus:1") {
+            return Caret.Field
+        }
+        if not window.is_empty() and words.contains("program:{window}") {
+            known = true
+        }
+    }
+    return if known { Caret.NoField } else { Caret.Unknown }
+}
+
+@test
+fn reads_which_field_has_focus() {
+    let info = "Group [x11::0] has 1 InputContext(s)\n  IC [e2] program:spotify frontend:dbus cap:6000000032 focus:0\nGroup [wayland:] has 2 InputContext(s)\n  IC [3e] program:discord frontend:wayland_v2 cap:72 focus:0\n  IC [da] program:com.t3tools.T3Code frontend:wayland_v2 cap:80072 focus:1\n"
+    assert(read_debug_info(info, "com.t3tools.T3Code") == Caret.Field)
+    let none_focused = info.replace("focus:1", "focus:0")
+    assert(read_debug_info(none_focused, "com.t3tools.T3Code") == Caret.NoField)
+    assert(read_debug_info(none_focused, "discord") == Caret.NoField)
+    assert(read_debug_info(none_focused, "foot") == Caret.Unknown)
+    assert(read_debug_info(none_focused, "") == Caret.Unknown)
+    assert(read_debug_info("", "discord") == Caret.Unknown)
+}

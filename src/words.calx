@@ -1,0 +1,193 @@
+import std.fs.{exists, read_text, write_text}
+import std.regex.{Regex}
+
+/// A word bank entry: how a word is spelled, and what the speech model writes instead.
+pub struct Entry {
+    pub word: String
+    pub heard: List<String>
+}
+
+/// Reads a word bank: one word a line, then `=` and what it's heard as, comma separated.
+/// Blank lines and lines starting with `#` are skipped.
+pub fn parse(text: String) -> List<Entry> {
+    var out: List<Entry> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() or t.starts_with("#") {
+            continue
+        }
+        if let (word, rest) = t.split_once("=") {
+            var heard: List<String> = []
+            for h in rest.split(",") {
+                if not h.trim().is_empty() {
+                    heard.push(h.trim().copy())
+                }
+            }
+            out.push(Entry { word: word.trim().copy(), heard: heard })
+        } else {
+            out.push(Entry { word: t.copy(), heard: [] })
+        }
+    }
+    return out
+}
+
+/// The word bank at `path`, or none when there's no file.
+pub fn load(path: String) -> List<Entry> {
+    if not exists(path) {
+        return []
+    }
+    match read_text(path) {
+        ok(t) => return parse(t ?? String()),
+        err(_) => return [],
+    }
+}
+
+fn special(r: String) -> bool {
+    return "\\.+*?()|[]\{\}^$#&-~".contains(r)
+}
+
+/// `text` as a regex that matches it literally.
+pub fn escape(text: String) -> String {
+    var out = String()
+    for r in text.split("") {
+        if special(r) {
+            out.push_str("\\")
+        }
+        out.push_str(r)
+    }
+    return out
+}
+
+fn pattern(heard: String) -> String {
+    var word_rune = Regex.new(#"\w"#)!
+    // The first and last runes, which can be more than a byte, as in "Tromsø".
+    let runes = heard.split("")
+    let start = if word_rune.is_match(runes[0]) { #"\b"# } else { "" }
+    let end = if word_rune.is_match(runes[runes.len() - 1]) { #"\b"# } else { "" }
+    return "(?i){start}{escape(heard)}{end}"
+}
+
+/// Replaces each thing a word is heard as with the word, ignoring case, at word boundaries.
+pub fn replace(text: String, entries: List<Entry>) -> String {
+    var out = text.copy()
+    for e in entries {
+        for h in e.heard {
+            if h.is_empty() {
+                continue
+            }
+            var re = Regex.new(pattern(h))!
+            let word = e.word.copy()
+            out = re.replace_all_with(out, |_| word.copy())
+        }
+    }
+    return out
+}
+
+/// The word list as the cleanup prompt takes it.
+pub fn for_prompt(entries: List<Entry>) -> String {
+    var parts: List<String> = []
+    for e in entries {
+        if e.heard.is_empty() {
+            parts.push(e.word.copy())
+        } else {
+            var quoted: List<String> = []
+            for h in e.heard {
+                quoted.push("\"{h}\"")
+            }
+            parts.push("{e.word} (may be heard as {quoted.join(" or ")})")
+        }
+    }
+    return parts.join("; ")
+}
+
+/// The words alone, for a speech-to-text prompt.
+pub fn for_stt(entries: List<Entry>) -> String {
+    var parts: List<String> = []
+    for e in entries {
+        parts.push(e.word.copy())
+    }
+    return parts.join(", ")
+}
+
+/// Adds `word` to the bank at `path`, with `heard` as something it's heard as, keeping the rest of
+/// the file as it is. Gives what the line says now.
+pub fn add(path: String, word: String, heard: String?) -> String ! Error {
+    let text = if exists(path) { (try read_text(path)) ?? String() } else { String() }
+    var lines = text.lines()
+    var found = false
+    var said = String()
+    for (i, line) in lines.copy().enumerate() {
+        let t = line.trim()
+        if t.is_empty() or t.starts_with("#") {
+            continue
+        }
+        let name = if let (w, _) = t.split_once("=") { w.trim().copy() } else { t.copy() }
+        if name != word {
+            continue
+        }
+        found = true
+        var e = parse(t.copy())[0].copy()
+        if let h = heard {
+            if not e.heard.any(|x| x.to_lower_root() == h.to_lower_root()) {
+                e.heard.push(h.copy())
+            }
+        }
+        said = line_of(e)
+        lines[i] = said.copy()
+        break
+    }
+    if not found {
+        var e = Entry { word: word.copy(), heard: [] }
+        if let h = heard {
+            e.heard.push(h.copy())
+        }
+        said = line_of(e)
+        lines.push(said.copy())
+    }
+    try write_text(path, "{lines.join("\n")}\n")
+    return said
+}
+
+fn line_of(e: Entry) -> String {
+    if e.heard.is_empty() {
+        return e.word.copy()
+    }
+    return "{e.word} = {e.heard.join(", ")}"
+}
+
+@test
+fn parses_words_and_what_they_are_heard_as() {
+    let es = parse("# comment\nClaude Code = cloud code, clod code\n\nHyprland = hyper land\nOmarchy\n")
+    assert(es.len() == 3)
+    assert(es[0].word == "Claude Code")
+    assert(es[0].heard == ["cloud code", "clod code"])
+    assert(es[2].heard.is_empty())
+}
+
+@test
+fn replaces_at_word_boundaries_ignoring_case() {
+    let es = parse("Claude Code = cloud code\nHyprland = hyper land\nllama.cpp = llama cpp")
+    assert(replace("I use Cloud Code on hyper land.", es) == "I use Claude Code on Hyprland.")
+    assert(replace("cloud codes", es) == "cloud codes")
+    assert(replace("cloud code cloud code", es) == "Claude Code Claude Code")
+    assert(replace("build llama cpp first", es) == "build llama.cpp first")
+    // Words that start or end with a rune of more than a byte.
+    let no = parse("Tromsø = tromsø, trums\nÆrlig = ærli")
+    assert(replace("jeg bor i TROMSØ og trums", no) == "jeg bor i Tromsø og Tromsø")
+    assert(replace("ærli talt", no) == "Ærlig talt")
+    assert(replace("ærligvis", no) == "ærligvis")
+}
+
+@test
+fn escapes_regex_characters() {
+    assert(escape("a.b+c") == #"a\.b\+c"#)
+    let es = parse("C++ = c plus plus\nC# = c sharp")
+    assert(replace("I write c plus plus and C sharp.", es) == "I write C++ and C#.")
+}
+
+@test
+fn writes_the_prompt_list() {
+    let es = parse("Claude Code = cloud code, clod code\nOmarchy")
+    assert(for_prompt(es) == #"Claude Code (may be heard as "cloud code" or "clod code"); Omarchy"#)
+    assert(for_stt(es) == "Claude Code, Omarchy")
+}
