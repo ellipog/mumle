@@ -1,0 +1,62 @@
+import std.http.{Form, Request, post_form}
+import std.json.{parse}
+import std.regex.{Regex}
+import config.{Stt}
+import text.{clip}
+
+/// Starts sending the WAV file to the speech-to-text server. `words` goes as the prompt when the
+/// config asks for it.
+pub fn send(s: Stt, wav: List<u8>, words: String) -> Request {
+    var form = Form.new().file("file", "speech.wav", wav, "audio/wav").field("response_format", "json")
+    if s.api == "whisper-cpp" {
+        form = form.field("temperature", "0")
+    } else {
+        form = form.field("model", if s.model.is_empty() { String("default") } else { s.model.copy() })
+    }
+    if not s.language.is_empty() {
+        form = form.field("language", s.language.copy())
+    }
+    if s.send_words and not words.is_empty() {
+        form = form.field("prompt", words.copy())
+    }
+    return post_form(s.url.copy(), [], form, s.timeout_ms, 1 << 22)
+}
+
+/// The text in the server's answer, with whitespace and the markers some models write for silence
+/// taken out.
+pub fn text_of(body: String) -> String ! Error {
+    let tree = try parse(body)
+    if let t = tree.get("text")?.as_str() {
+        return tidy(t.copy())
+    }
+    if let e = tree.pointer("/error/message")?.as_str() {
+        fail Error.new(e.copy())
+    }
+    if let e = tree.get("error")?.as_str() {
+        fail Error.new(e.copy())
+    }
+    fail Error.new("no text in the answer: {clip(body, 200)}")
+}
+
+/// The transcript without `[BLANK_AUDIO]`, `<|nocaptions|>` and the like, on one line.
+pub fn tidy(text: String) -> String {
+    var markers = Regex.new(#"(?i)\[(blank_audio|music|noise|silence|inaudible)\]|\((music|silence|noise)\)|<\|[a-z_]+\|>"#)!
+    var space = Regex.new(#"\s+"#)!
+    return space.replace_all(markers.replace_all(text, " "), " ").trim().copy()
+}
+
+@test
+fn reads_the_text() ! Error {
+    assert(try text_of(#"{"text":"  Hello there. "}"#) == "Hello there.")
+    assert(try text_of(#"{"text":"[BLANK_AUDIO]"}"#) == "")
+    assert(try text_of(#"{"text":"<|nocaptions|>"}"#) == "")
+    assert(try text_of(#"{"text":" one\n two "}"#) == "one two")
+}
+
+@test
+fn says_what_went_wrong() {
+    match text_of(#"{"error":{"message":"bad audio"}}"#) {
+        ok(_) => panic("it read"),
+        err(e) => assert("{e}" == "bad audio"),
+    }
+}

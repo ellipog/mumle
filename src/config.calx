@@ -1,0 +1,447 @@
+import std.env.{variable}
+import std.fs.{exists, read_text}
+import std.json.{Json}
+import std.toml.{Toml, parse}
+
+/// The speech-to-text server.
+pub struct Stt {
+    /// Where to POST the audio.
+    pub url: String
+    /// `openai` for `/v1/audio/transcriptions`, `whisper-cpp` for whisper.cpp's `/inference`.
+    pub api: String
+    /// Sent as `language` when it isn't empty.
+    pub language: String
+    /// Sent as `model` when it isn't empty.
+    pub model: String
+    /// Send the word bank as the `prompt`, which Whisper models use as context.
+    pub send_words: bool
+    pub timeout_ms: u32
+}
+
+/// The chat model that cleans up the transcript.
+pub struct Cleanup {
+    pub enabled: bool
+    pub url: String
+    pub model: String
+    pub api_key: String
+    /// A prompt file, or empty for the built-in prompt.
+    pub prompt: String
+    /// Whether the built-in worked examples go before each transcript.
+    pub examples: bool
+    /// Extra fields for each request.
+    pub options: LinkedMap<String, Json>
+    /// Past this, the raw transcript is typed.
+    pub timeout_ms: u32
+}
+
+/// A hotkey's settings: the `default` profile, or one of `[profile.NAME]` over it.
+pub struct Profile {
+    pub name: String
+    /// `type`, `paste` or `card`.
+    pub output: String
+    pub stt: Stt
+    pub cleanup: Cleanup
+}
+
+/// A server mumle starts and keeps running.
+pub struct Server {
+    pub start: String
+    pub health: String
+    /// What it serves, as `PROFILE.SECTION` (`no.stt`). Those wait for it to be ready.
+    pub uses: List<String>
+}
+
+pub struct Config {
+    pub path: String
+    pub mic: String
+    pub max_seconds: i64
+    pub history: bool
+    pub words: String
+    /// Window classes that paste with Ctrl+Shift+V.
+    pub terminals: List<String>
+    pub profiles: List<Profile>
+    pub servers: List<Server>
+}
+
+pub fn home() -> String {
+    return variable("HOME") ?? String("/tmp")
+}
+
+/// The path with a leading `~/` made the home folder.
+pub fn expand(path: String) -> String {
+    if path == "~" {
+        return home()
+    }
+    if path.starts_with("~/") {
+        return "{home()}/{path[2..]}"
+    }
+    return path.copy()
+}
+
+fn xdg(name: String, fallback: String) -> String {
+    if let v = variable(name) {
+        if v.starts_with("/") {
+            return "{v}/mumle"
+        }
+    }
+    return "{home()}/{fallback}/mumle"
+}
+
+pub fn config_dir() -> String {
+    return xdg("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn state_dir() -> String {
+    return xdg("XDG_STATE_HOME", ".local/state")
+}
+
+/// What `scheme://host:port` the URL is on, with `/health` after it.
+pub fn health_of(url: String) -> String {
+    if let at = url.find("://") {
+        let rest = url[at + 3..]
+        if let slash = rest.find("/") {
+            return "{url[0..at + 3]}{rest[0..slash]}/health"
+        }
+    }
+    return "{url.trim_suffix("/")}/health"
+}
+
+fn key_path(profile: String, section: String, key: String) -> String {
+    var parts: List<String> = []
+    if not profile.is_empty() {
+        parts.push("profile")
+        parts.push(profile.copy())
+    }
+    if not section.is_empty() {
+        parts.push(section.copy())
+    }
+    parts.push(key.copy())
+    return parts.join(".")
+}
+
+fn name_of(section: String, key: String) -> String {
+    return if section.is_empty() { key.copy() } else { "{section}.{key}" }
+}
+
+/// The value for a key, the profile's own first, then the top level's. A profile's own `stt` or
+/// `cleanup` section replaces the top-level one whole, so a second STT server doesn't pick up
+/// the first one's language or model.
+fn find(doc: Toml, profile: String, section: String, key: String) -> Toml? {
+    if not profile.is_empty() {
+        if let v = doc.path(key_path(profile, section, key)) {
+            return some(v)
+        }
+        if not section.is_empty() {
+            if let _ = doc.path("profile.{profile}.{section}") {
+                return none
+            }
+        }
+    }
+    return doc.path(key_path("", section, key))
+}
+
+fn text_at(doc: Toml, profile: String, section: String, key: String, fallback: String) -> String ! Error {
+    if let v = find(doc, profile, section, key) {
+        if let s = v.as_str() {
+            return s.copy()
+        }
+        fail Error.new("{name_of(section, key)} should be a string, not {v.kind()}")
+    }
+    return fallback.copy()
+}
+
+fn flag(doc: Toml, profile: String, section: String, key: String, fallback: bool) -> bool ! Error {
+    if let v = find(doc, profile, section, key) {
+        if let b = v.as_bool() {
+            return b
+        }
+        fail Error.new("{name_of(section, key)} should be true or false, not {v.kind()}")
+    }
+    return fallback
+}
+
+fn number(doc: Toml, profile: String, section: String, key: String, fallback: i64) -> i64 ! Error {
+    if let v = find(doc, profile, section, key) {
+        if let n = v.as_i64() {
+            if n < 0 {
+                fail Error.new("{name_of(section, key)} can't be below 0")
+            }
+            return n
+        }
+        fail Error.new("{name_of(section, key)} should be a whole number, not {v.kind()}")
+    }
+    return fallback
+}
+
+fn texts(doc: Toml, key: String, fallback: List<String>) -> List<String> ! Error {
+    if let v = doc.get(key) {
+        var out: List<String> = []
+        for i in 0usize..v.len() {
+            if let s = v.at(i)?.as_str() {
+                out.push(s.copy())
+            } else {
+                fail Error.new("{key} should be a list of strings")
+            }
+        }
+        if v.kind() != "an array" {
+            fail Error.new("{key} should be a list of strings, not {v.kind()}")
+        }
+        return out
+    }
+    return fallback.copy()
+}
+
+/// The TOML value as JSON, for request options. Dates become their TOML text.
+pub fn to_json(v: Toml) -> Json {
+    match v {
+        Toml.Str(s) => return Json.Str(s.copy()),
+        Toml.Int(n) => return Json.Int(n),
+        Toml.Float(f) => return Json.Float(f),
+        Toml.Bool(b) => return Json.Bool(b),
+        Toml.Array(items) => {
+            var out: List<Json> = []
+            for x in items {
+                out.push(to_json(x))
+            }
+            return Json.Array(out)
+        },
+        Toml.Table(t) => {
+            var out: LinkedMap<String, Json> = LinkedMap()
+            for (k, x) in t {
+                out.insert(k.copy(), to_json(x))
+            }
+            return Json.Object(out)
+        },
+        _ => return Json.Str("{v}"),
+    }
+}
+
+/// llama.cpp's options for a cleanup: the most likely token each time, the system prompt kept
+/// cached between requests, and Qwen's thinking off.
+fn default_options() -> LinkedMap<String, Json> {
+    var kwargs: LinkedMap<String, Json> = LinkedMap()
+    kwargs.insert("enable_thinking", Json.Bool(false))
+    var out: LinkedMap<String, Json> = LinkedMap()
+    out.insert("top_k", Json.Int(1))
+    out.insert("cache_prompt", Json.Bool(true))
+    out.insert("chat_template_kwargs", Json.Object(kwargs))
+    return out
+}
+
+fn options(doc: Toml, profile: String) -> LinkedMap<String, Json> ! Error {
+    if let v = find(doc, profile, "cleanup", "options") {
+        if let Json.Object(m) = to_json(v) {
+            return m
+        }
+        fail Error.new("cleanup.options should be a table, such as \{ top_k = 1 \}")
+    }
+    return default_options()
+}
+
+fn profile_of(doc: Toml, p: String) -> Profile ! Error {
+    let name = if p.is_empty() { String("default") } else { p.copy() }
+    let api = try text_at(doc, p, "stt", "api", "openai")
+    if api != "openai" and api != "whisper-cpp" {
+        fail Error.new("stt.api should be \"openai\" or \"whisper-cpp\", not \"{api}\"")
+    }
+    let output = try text_at(doc, p, "", "output", "type")
+    if output != "type" and output != "paste" and output != "card" {
+        fail Error.new("output should be \"type\", \"paste\" or \"card\", not \"{output}\"")
+    }
+    let stt = Stt {
+        url: try text_at(doc, p, "stt", "url", "http://127.0.0.1:8096/v1/audio/transcriptions"),
+        api: api,
+        language: try text_at(doc, p, "stt", "language", ""),
+        model: try text_at(doc, p, "stt", "model", ""),
+        send_words: try flag(doc, p, "stt", "send_words", false),
+        timeout_ms: u32.wrap((try number(doc, p, "stt", "timeout_ms", 20000)).min(3600000)),
+    }
+    let prompt = try text_at(doc, p, "cleanup", "prompt", "")
+    let cleanup = Cleanup {
+        enabled: try flag(doc, p, "cleanup", "enabled", true),
+        url: try text_at(doc, p, "cleanup", "url", "http://127.0.0.1:8090/v1/chat/completions"),
+        model: try text_at(doc, p, "cleanup", "model", ""),
+        api_key: try text_at(doc, p, "cleanup", "api_key", ""),
+        prompt: if prompt.is_empty() { prompt } else { expand(prompt) },
+        examples: try flag(doc, p, "cleanup", "examples", true),
+        options: try options(doc, p),
+        timeout_ms: u32.wrap((try number(doc, p, "cleanup", "timeout_ms", 1500)).min(3600000)),
+    }
+    return Profile { name: name, output: output, stt: stt, cleanup: cleanup }
+}
+
+/// Adds the server profile `name`'s `section` starts, or adds `name.section` to its uses when
+/// another profile or section starts it too.
+fn add_server(servers: mut List<Server>, doc: Toml, name: String, section: String, url: String) ! Error {
+    let p = if name == "default" { String() } else { name.copy() }
+    let start = try text_at(doc, p, section, "start", "")
+    if start.is_empty() {
+        return
+    }
+    let role = "{name}.{section}"
+    for i in 0usize..servers.len() {
+        if servers[i].start == start {
+            if not servers[i].uses.contains(role) {
+                servers[i].uses.push(role)
+            }
+            return
+        }
+    }
+    let health = try text_at(doc, p, section, "health", health_of(url))
+    servers.push(Server { start: start, health: health, uses: [role] })
+}
+
+/// Adds the servers `prof` starts. A cleanup that's off starts nothing.
+fn add_servers(servers: mut List<Server>, doc: Toml, prof: Profile) ! Error {
+    try add_server(mut servers, doc, prof.name, "stt", prof.stt.url)
+    if prof.cleanup.enabled {
+        try add_server(mut servers, doc, prof.name, "cleanup", prof.cleanup.url)
+    }
+}
+
+fn default_terminals() -> List<String> {
+    return ["Alacritty", "kitty", "foot", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "xterm-256color"]
+}
+
+/// The config in `text`, read from `path`.
+pub fn from_text(text: String, path: String) -> Config ! Error {
+    let doc = match parse(text) {
+        ok(d) => d,
+        err(e) => fail Error.new("{path}: {e}"),
+    }
+    // Bound before the list, which would leak if the try failed inside it (CLX-675).
+    let first = try profile_of(doc, "")
+    var profiles: List<Profile> = [first]
+    var servers: List<Server> = []
+    try add_servers(mut servers, doc, profiles[0])
+    if let ps = doc.get("profile") {
+        for name in ps.keys() {
+            if name == "default" {
+                fail Error.new("{path}: [profile.default] is the top level of the file; put those settings there")
+            }
+            // Keys are looked up as dotted paths, so a dot in the name would hide its settings.
+            if name.contains(".") {
+                fail Error.new("{path}: a profile's name can't have a dot in it: \"{name}\"")
+            }
+            let prof = try profile_of(doc, name)
+            try add_servers(mut servers, doc, prof)
+            profiles.push(prof)
+        }
+    }
+    return Config {
+        path: path.copy(),
+        mic: try text_at(doc, "", "", "mic", ""),
+        max_seconds: try number(doc, "", "", "max_seconds", 300),
+        history: try flag(doc, "", "", "history", true),
+        words: expand(try text_at(doc, "", "", "words", "{config_dir()}/words.txt")),
+        terminals: try texts(doc, "terminals", default_terminals()),
+        profiles: profiles,
+        servers: servers,
+    }
+}
+
+/// The config file at `path`, or the defaults when there's none.
+pub fn load(path: String) -> Config ! Error {
+    let body = if exists(path) { (try read_text(path)) ?? String() } else { String() }
+    return try from_text(body, path)
+}
+
+pub fn default_path() -> String {
+    return "{config_dir()}/config.toml"
+}
+
+impl Config {
+    /// The profile called `name`, or none.
+    pub fn profile(self, name: String) -> Profile? {
+        let want = if name.is_empty() { String("default") } else { name.copy() }
+        for p in self.profiles {
+            if p.name == want {
+                return some(p.copy())
+            }
+        }
+        return none
+    }
+}
+
+@test
+fn reads_defaults_from_an_empty_file() ! Error {
+    let c = try from_text("", "x.toml")
+    assert(c.profiles.len() == 1)
+    assert(c.profiles[0].name == "default")
+    assert(c.profiles[0].stt.url == "http://127.0.0.1:8096/v1/audio/transcriptions")
+    assert(c.profiles[0].cleanup.options.len() == 3)
+    assert(c.servers.is_empty())
+}
+
+@test
+fn profiles_override_the_top_level() ! Error {
+    let c = try from_text(#"
+        mic = "hush_mic"
+
+        [stt]
+        url = "http://127.0.0.1:8096/v1/audio/transcriptions"
+        language = "en"
+        start = "crispasr --server --port 8096"
+
+        [cleanup]
+        url = "http://127.0.0.1:8090/v1/chat/completions"
+        start = "llama-server --port 8090"
+        options = { top_k = 1 }
+
+        [profile.no]
+        output = "card"
+
+        [profile.no.stt]
+        url = "http://127.0.0.1:8099/inference"
+        api = "whisper-cpp"
+        start = "whisper-server --port 8099"
+        "#, "x.toml")
+    assert(c.mic == "hush_mic")
+    let no = c.profile("no")!
+    assert(no.output == "card")
+    assert(no.stt.api == "whisper-cpp")
+    assert(no.stt.url == "http://127.0.0.1:8099/inference")
+    assert(no.stt.language == "")
+    assert(c.profile("default")!.stt.language == "en")
+    assert(no.cleanup.url == "http://127.0.0.1:8090/v1/chat/completions")
+    assert(no.cleanup.options.len() == 1)
+    assert(c.servers.len() == 3)
+    assert(c.servers[2].health == "http://127.0.0.1:8099/health")
+    // Norwegian waits for its own STT server and the shared cleanup one, not the English STT.
+    assert(c.servers[0].uses == ["default.stt"])
+    assert(c.servers[1].uses == ["default.cleanup", "no.cleanup"])
+    assert(c.servers[2].uses == ["no.stt"])
+}
+
+@test
+fn starts_no_server_for_a_cleanup_thats_off() {
+    let c = from_text("[stt]\nstart = \"whisper-server\"\n[cleanup]\nenabled = false\nstart = \"llama-server\"\n", "x.toml")!
+    assert(c.servers.len() == 1)
+    assert(c.servers[0].uses == ["default.stt"])
+}
+
+@test
+fn refuses_a_profile_name_with_a_dot() {
+    match from_text("[profile.\"en.us\"]\noutput = \"card\"\n", "x.toml") {
+        ok(_) => panic("a profile name with a dot was taken"),
+        err(e) => assert("{e}".contains("can't have a dot")),
+    }
+}
+
+@test
+fn says_what_is_wrong() {
+    match from_text("[stt]\napi = \"grpc\"", "x.toml") {
+        ok(_) => panic("it read"),
+        err(e) => assert("{e}".contains("stt.api")),
+    }
+    match from_text("output = 3", "x.toml") {
+        ok(_) => panic("it read"),
+        err(e) => assert("{e}".contains("output should be a string")),
+    }
+}
+
+@test
+fn finds_the_health_url() {
+    assert(health_of("http://127.0.0.1:8090/v1/chat/completions") == "http://127.0.0.1:8090/health")
+    assert(health_of("http://localhost:8099") == "http://localhost:8099/health")
+}

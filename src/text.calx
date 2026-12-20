@@ -1,0 +1,58 @@
+import std.bytes
+import std.text.utf8.{decode_lossy_unicode}
+
+/// At most the first `n` bytes of `s`, cut back to where a rune starts, for quoting a server's
+/// answer in a message.
+pub fn clip(s: String, n: usize) -> String {
+    if s.len() <= n {
+        return s.copy()
+    }
+    let b = s.to_bytes()
+    var end = n
+    while end > 0 and (b[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return s[0..end].copy()
+}
+
+/// Takes each whole line out of `buf`, and leaves what's after the last line break, which can
+/// end inside a rune, for the next read. Bytes that aren't UTF-8 come out as U+FFFD.
+pub fn take_lines(buf: mut List<u8>) -> List<String> {
+    var lines: List<String> = []
+    var from = 0usize
+    while let at = bytes.find_byte(buf, 10, from: from) {
+        lines.push(decode_lossy_unicode(buf, from, at))
+        from = at + 1
+    }
+    if from > 0 {
+        buf = buf[from..]
+    }
+    return lines
+}
+
+@test
+fn clips_where_a_rune_starts() {
+    assert(clip("abc", 5) == "abc")
+    assert(clip("abc", 2) == "ab")
+    // "går" is g, then å in two bytes.
+    assert(clip("går", 2) == "g")
+    assert(clip("går", 3) == "gå")
+    assert(clip("ø", 1) == "")
+}
+
+@test
+fn takes_whole_lines() {
+    var buf = "one\ntwo\nthr".to_bytes()
+    let first = take_lines(mut buf)
+    assert(first == ["one", "two"])
+    assert(String.from_utf8(buf.copy()) == some(String("thr")))
+    // A read that ends inside "ø" keeps its first byte until the rest comes.
+    let o = "ø\n".to_bytes()
+    buf.extend(o[0..1])
+    assert(take_lines(mut buf).is_empty())
+    buf.extend(o[1..])
+    assert(take_lines(mut buf) == ["thrø"])
+    assert(buf.is_empty())
+    var bad: List<u8> = [104, 255, 10]
+    assert(take_lines(mut bad) == ["h\u{FFFD}"])
+}

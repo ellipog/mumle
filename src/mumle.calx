@@ -1,0 +1,290 @@
+import std.cli.{cli}
+import std.fs.{exists, make_dir_all, real_path}
+import std.io.{flush}
+import std.json.{parse}
+import std.net.{Event, Net}
+import std.process.{Command, exit}
+import std.thread.{sleep}
+import config.{config_dir, default_path, load}
+import daemon.{serve, socket_name}
+import text.{take_lines}
+import words
+
+/// Starts recording.
+@cli
+struct StartArgs {
+    /// The profile to use, from the config's [profile.NAME].
+    @positional
+    profile: String = ""
+}
+
+/// Starts recording, or stops it and types what was said.
+@cli
+struct ToggleArgs {
+    /// The profile to use when it starts.
+    @positional
+    profile: String = ""
+}
+
+/// Transcribes and cleans up a WAV file, and prints the result rather than typing it.
+@cli
+struct FileArgs {
+    /// The WAV file.
+    @positional
+    path: String
+    /// The profile to use.
+    profile: String = "default"
+}
+
+/// Runs the word bank and the cleanup model on text, as if it had been heard, and prints the
+/// result.
+@cli
+struct CleanArgs {
+    /// The text.
+    @positional
+    text: List<String>
+    /// The profile to use.
+    profile: String = "default"
+}
+
+/// Adds a word to the word bank, or what it's heard as to one that's there.
+@cli
+struct AddWordArgs {
+    /// The word as it should be written.
+    @positional
+    word: String
+    /// What the speech model writes for it.
+    @positional
+    heard: String?
+}
+
+@cli
+enum Cmd {
+    /// Runs the daemon, which starts the servers in the config, records and types.
+    Serve
+    Start(StartArgs)
+    /// Stops recording and types what was said.
+    Stop
+    Toggle(ToggleArgs)
+    /// Throws away the recording or the dictation in progress.
+    Cancel
+    /// Prints the daemon's state.
+    Status
+    /// Prints the last dictation.
+    Last
+    /// Copies the last dictation to the clipboard.
+    Copy
+    /// Prints the daemon's events as JSON lines, reconnecting when it restarts.
+    Watch
+    File(FileArgs)
+    Clean(CleanArgs)
+    AddWord(AddWordArgs)
+    /// Reads the config and prints what it found.
+    Check
+    /// Stops the daemon.
+    Quit
+}
+
+/// Dictation for Hyprland.
+@cli(name: "mumle")
+struct Args {
+    /// The config file.
+    config: String?
+    @command
+    cmd: Cmd
+}
+
+/// Sends a command to the daemon, and gives each line it answers to `f` until it closes the
+/// connection. False when the daemon isn't running.
+fn talk(line: String, f: FnMut(String)) -> bool {
+    let net = Net.new()!
+    let conn = match net.connect_local(socket_name()) {
+        ok(c) => c,
+        err(_) => return false,
+    }
+    net.write(conn, "{line}\n".to_bytes())
+    var events = List<Event>()
+    var buf: List<u8> = []
+    var opened = false
+    loop {
+        net.poll(-1, mut events)
+        for e in events {
+            match e {
+                Connected(_) => opened = true,
+                Received(c) => {
+                    _ = net.read(c, mut buf)
+                    for l in take_lines(mut buf) {
+                        f(l.copy())
+                    }
+                },
+                Closed(_) => return opened,
+                _ => {},
+            }
+        }
+    }
+}
+
+fn not_running() {
+    eprintln("mumle: the daemon isn't running; start it with `mumle serve`")
+    exit(1)
+}
+
+/// Sends a command and prints the answer, exiting with 1 when the answer is an error.
+fn ask(line: String) {
+    var failed = false
+    let went = talk(line, |l| {
+        println(l)
+        if l.starts_with("\{\"event\":\"error\"") {
+            failed = true
+        }
+    })
+    if not went {
+        not_running()
+    }
+    if failed {
+        exit(1)
+    }
+}
+
+fn watch() {
+    loop {
+        let went = talk("watch", |l| {
+            println(l)
+            flush()
+        })
+        if not went {
+            println("\{\"event\":\"state\",\"state\":\"offline\"\}")
+            flush()
+        }
+        unsafe { sleep(1_000_000_000) }
+    }
+}
+
+fn copy_last() {
+    var text = String()
+    var got = false
+    let went = talk("last", |l| {
+        match parse(l) {
+            ok(j) => {
+                text = (j.get("text")?.as_str() ?? "").copy()
+                got = true
+            },
+            err(_) => {},
+        }
+    })
+    if not went {
+        not_running()
+    }
+    if not got or text.is_empty() {
+        eprintln("mumle: nothing to copy")
+        exit(1)
+    }
+    match Command.new("wl-copy").input_text(text).status() {
+        ok(_) => {},
+        err(e) => {
+            eprintln("mumle: can't run wl-copy: {e}")
+            exit(1)
+        },
+    }
+}
+
+fn main() {
+    let a = Args.parse()
+    // A missing config at the default path means the defaults, but one that was named is a
+    // mistake.
+    if let given = a.config {
+        if not exists(given) {
+            eprintln("mumle: there's no config at {given}")
+            exit(1)
+        }
+    }
+    let path = a.config ?? default_path()
+    match a.cmd {
+        Cmd.Serve => {
+            let cfg = match load(path) {
+                ok(c) => c,
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+            match serve(cfg) {
+                ok => {},
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+        },
+        Cmd.Start(s) => ask("start {s.profile}"),
+        Cmd.Stop => ask("stop"),
+        Cmd.Toggle(t) => ask("toggle {t.profile}"),
+        Cmd.Cancel => ask("cancel"),
+        Cmd.Status => ask("status"),
+        Cmd.Last => ask("last"),
+        Cmd.Copy => copy_last(),
+        Cmd.Watch => watch(),
+        Cmd.File(f) => {
+            let full = match real_path(f.path) {
+                ok(p) => p,
+                err(e) => {
+                    eprintln("mumle: can't find {f.path}: {e}")
+                    exit(1)
+                },
+            }
+            ask("file {f.profile} {full}")
+        },
+        Cmd.Clean(c) => {
+            let text = c.text.join(" ").split_whitespace().join(" ")
+            if text.is_empty() {
+                eprintln("mumle: clean needs some text")
+                exit(1)
+            }
+            ask("clean {c.profile} {text}")
+        },
+        Cmd.AddWord(w) => {
+            let cfg = match load(path) {
+                ok(c) => c,
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+            match make_dir_all(config_dir()) {
+                ok => {},
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+            match words.add(cfg.words, w.word, w.heard) {
+                ok(line) => println("{cfg.words}: {line}"),
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+        },
+        Cmd.Check => {
+            match load(path) {
+                ok(c) => {
+                    println("config: {c.path}")
+                    println("words: {c.words} ({words.load(c.words).len()} words)")
+                    println("mic: {if c.mic.is_empty() { String("the default source") } else { c.mic.copy() }}")
+                    for p in c.profiles {
+                        println("profile {p.name}: {p.stt.api} {p.stt.url}, cleanup {if p.cleanup.enabled { p.cleanup.url.copy() } else { String("off") }}, output {p.output}")
+                    }
+                    for s in c.servers {
+                        println("server: {s.start}")
+                        println("  health: {s.health}")
+                    }
+                },
+                err(e) => {
+                    eprintln("mumle: {e}")
+                    exit(1)
+                },
+            }
+        },
+        Cmd.Quit => ask("quit"),
+    }
+}

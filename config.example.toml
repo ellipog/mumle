@@ -1,0 +1,58 @@
+# mumle reads ~/.config/mumle/config.toml, or the file given with --config.
+# Every key is optional. These are the defaults, except the server commands and `language`, which
+# is empty by default and leaves the language to the server.
+
+# The PipeWire source to record from, by name (`pactl list short sources` lists them). Empty
+# records from the default source.
+mic = ""
+# A recording stops by itself after this many seconds.
+max_seconds = 300
+# Keep each dictation in ~/.local/state/mumle/history.jsonl.
+history = true
+words = "~/.config/mumle/words.txt"
+# "type" types the text with wtype, "paste" puts it on the clipboard and presses Ctrl+V
+# (Ctrl+Shift+V in terminals), "card" always shows the result card. With no focused window the
+# card shows either way.
+output = "type"
+# Window classes that get Ctrl+Shift+V when pasting.
+terminals = ["Alacritty", "kitty", "foot", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "xterm-256color"]
+
+[stt]
+url = "http://127.0.0.1:8096/v1/audio/transcriptions"
+# "openai" for servers with /v1/audio/transcriptions, "whisper-cpp" for whisper.cpp's /inference.
+api = "openai"
+language = "en"
+# Sent as `model`, for servers that serve several.
+model = ""
+# Send the word bank as the transcription prompt, which Whisper models read.
+send_words = false
+timeout_ms = 20000
+# mumle runs this when it starts and stops it when it quits. Leave it out to run the server
+# yourself. `health` is the URL mumle polls to know it's ready, by default /health on the
+# same host and port as `url`.
+start = "~/.local/share/mumle/crispasr/crispasr --server -m ~/.local/share/mumle/models/cohere-transcribe-2-q8_0.gguf --port 8096 -l en --gpu-backend cuda"
+
+[cleanup]
+enabled = true
+url = "http://127.0.0.1:8090/v1/chat/completions"
+model = ""
+# For hosted APIs, sent as a Bearer token.
+api_key = ""
+# A file with your own system prompt, where `{words}` becomes the word bank. Empty uses the
+# built-in one.
+prompt = ""
+# Put the built-in worked examples before the transcript.
+examples = true
+# When the model takes longer than this, the transcript is typed as heard.
+timeout_ms = 1500
+# Added to the request body as they are.
+options = { top_k = 1, cache_prompt = true, chat_template_kwargs = { enable_thinking = false } }
+start = "llama-server -m ~/.local/share/mumle/models/openwhispr-text-edit-4b-v1-Q4_K_M.gguf --host 127.0.0.1 --port 8090 -ngl 999 -c 8192 -np 1 --jinja --no-webui --reasoning off -fa on"
+
+# A profile is picked with `mumle start NAME` or `mumle toggle NAME`. Its top-level keys (output,
+# for one) fall back to the ones above. Its own [profile.NAME.stt] or [profile.NAME.cleanup]
+# replaces that section whole, so it doesn't take the English language setting along.
+[profile.no.stt]
+url = "http://127.0.0.1:8099/v1/audio/transcriptions"
+language = "no"
+start = "~/.local/share/mumle/crispasr/crispasr --server --backend whisper -m ~/.local/share/mumle/models/nb-whisper-large-q5_0.bin --port 8099 -l no --gpu-backend cuda"
