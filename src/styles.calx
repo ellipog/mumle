@@ -87,6 +87,42 @@ pub fn load(path: String, class: String) -> Style {
     }
 }
 
+/// Each app the text of a `styles.json` gives a style, as `class style`.
+pub fn chosen(text: String) -> List<String> {
+    var out: List<String> = []
+    let doc = match parse(text) {
+        ok(j) => j,
+        err(_) => return out,
+    }
+    let apps = doc.get("apps") else {
+        return out
+    }
+    for class in apps.keys() {
+        out.push("{class} {style_for(text, class).name}")
+    }
+    return out
+}
+
+/// What `mumle check` says about the `styles.json` at `path`.
+pub fn describe(path: String) -> String {
+    if not exists(path) {
+        return "{path} (none yet)"
+    }
+    let t = match read_text(path) {
+        ok(t) => t ?? String(),
+        err(_) => return "{path} (can't be read)",
+    }
+    match parse(t) {
+        ok(_) => {},
+        err(_) => return "{path} (not JSON, so every app gets the default)",
+    }
+    let apps = chosen(t)
+    if apps.is_empty() {
+        return "{path} (no apps)"
+    }
+    return "{path} ({apps.join(", ")})"
+}
+
 /// `text` as the style writes it.
 pub fn apply(style: Style, text: String) -> String {
     var t = text.copy()
@@ -111,6 +147,8 @@ fn finds_an_apps_style() {
     assert(style_for(file, "chromium").name == "default")
     assert(style_for(file, "").name == "default")
     assert(style_for("not json", "discord").name == "default")
+    assert(chosen(file).join(", ") == "discord casual, foot custom, odd default")
+    assert(chosen("not json").is_empty())
 }
 
 @test

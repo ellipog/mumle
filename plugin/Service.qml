@@ -17,6 +17,8 @@ Item {
 
   // offline, idle, recording, loading, transcribing or cleaning.
   property string phase: "offline"
+  // Whether the daemon has a model server running, and so holds GPU memory.
+  property bool loaded: false
   // This recording's latest input levels, oldest first, and how many have come, for the waveform.
   property var levels: []
   property int received: 0
@@ -45,6 +47,7 @@ Item {
     if (!e || typeof e !== "object" || typeof e.event !== "string") return
     if (e.event === "state") {
       root.phase = String(e.state || "").slice(0, 20)
+      root.loaded = e.loaded === true
       if (root.recording) {
         root.levels = []
         root.received = 0
@@ -96,6 +99,7 @@ Item {
     stdout: SplitParser { onRead: function(line) { root.handle(line) } }
     onExited: {
       root.phase = "offline"
+      root.loaded = false
       restartTimer.start()
     }
   }

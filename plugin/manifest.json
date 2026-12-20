@@ -5,7 +5,8 @@
   "version": "0.1.0",
   "author": "elliot",
   "license": "MIT",
-  "description": "Shows mumle's recording state, and the dictated text when there's no window to type it into.",
-  "kinds": ["service"],
-  "entryPoints": { "service": "Service.qml" }
+  "description": "Shows mumle's recording state, the dictated text when there's no window to type it into, and how dictations are written in each app.",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "Service.qml", "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "mumle", "category": "Audio", "defaultSection": "right", "allowMultiple": false }
 }

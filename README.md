@@ -48,11 +48,12 @@ mumle check
 
 Drop the `[profile.no.stt]` section if you don't want Norwegian; it starts a third server.
 
-Add the pill and the card to the Omarchy shell:
+Add the pill, the card and the bar icon to the Omarchy shell:
 
 ```sh
 cp -r plugin ~/.config/omarchy/plugins/elliot.mumle
 omarchy plugin enable elliot.mumle
+omarchy bar put elliot.mumle --section right
 ```
 
 Make mumle Omarchy's dictation backend:
@@ -106,6 +107,30 @@ With fcitx5 running, as it does on Omarchy, mumle asks it whether a text field h
 Windows in `paste_anywhere` put a paste into their message box when no field has focus, so mumle pastes there anyway, and presses the send key only once the paste has put a field in focus. T3 Code is on the list by default.
 
 Windows that fcitx5 doesn't know get the text either way.
+
+## Styles
+
+Each app can have its own style for dictations. Click the microphone in the bar to pick one for each open app:
+
+| Style | |
+|---|---|
+| Default | Cleaned up, with capitals and a period |
+| Casual | All lowercase, no period at the end, and slang kept |
+| Formal | Complete sentences, with filler and slang taken out |
+| Verbatim | The transcript as heard, after the word bank, with no cleanup |
+| Custom | Your own choice of lowercase, the period and cleanup, plus instructions for the cleanup model |
+
+Lowercase and the period are done by mumle after the cleanup, so they always hold. Formal, Casual and your own instructions go to the cleanup model, and the small default model follows them loosely: it drops filler, but won't rewrite your sentences.
+
+The styles are kept in `~/.config/mumle/styles.json`, which the bar panel writes and the daemon reads at each dictation:
+
+```json
+{ "apps": { "discord": { "style": "casual" },
+            "foot": { "style": "custom", "lowercase": true, "period": false,
+                      "cleanup": true, "notes": "Shell commands." } } }
+```
+
+The keys under `apps` are Hyprland window classes (`hyprctl activewindow` shows them). `mumle last` shows which app and style the last dictation got, and `omarchy-shell shell toggle elliot.mumle` opens the panel, for binding to a key.
 
 ## Commands
 
@@ -175,6 +200,7 @@ mumle waits for each server it starts until `health` answers 200, by default `/h
 
 ## Files
 
+- `~/.config/mumle/styles.json`: each app's style. See [Styles](#styles).
 - `~/.local/state/mumle/history.jsonl`: every dictation, with what was heard. Set `history = false` to keep none.
 - `~/.local/state/mumle/server-N.log`: each server's output, from the last time the daemon started.
 - `~/.local/state/mumle/daemon.log`: the daemon's output, when the Omarchy key started it.

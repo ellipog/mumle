@@ -9,6 +9,7 @@ import config.{config_dir, default_path, load}
 import daemon.{serve, socket_name}
 import text.{take_lines}
 import keys
+import styles
 import words
 
 /// Starts recording.
@@ -294,6 +295,7 @@ fn main() {
                 ok(c) => {
                     println("config: {c.path}")
                     println("words: {c.words} ({words.load(c.words).len()} words)")
+                    println("styles: {styles.describe(c.styles)}")
                     println("mic: {if c.mic.is_empty() { String("the default source") } else { c.mic.copy() }}")
                     println("send key: {if c.send_key.is_empty() { String("none") } else { c.send_key.copy() }}")
                     println("idle: {if c.idle_minutes <= 0 { String("servers keep running") } else { "servers stop after {c.idle_minutes} min unused" }}")

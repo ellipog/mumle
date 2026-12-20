@@ -13,6 +13,8 @@ idle_minutes = 3
 # Keep each dictation in ~/.local/state/mumle/history.jsonl.
 history = true
 words = "~/.config/mumle/words.txt"
+# Each app's style. The bar panel edits the file at this default place.
+styles = "~/.config/mumle/styles.json"
 # "type" types the text with wtype, "paste" puts it on the clipboard, presses Ctrl+V
 # (Ctrl+Shift+V in terminals) and puts the clipboard back, "card" always shows the result card.
 # With no focused text field the card shows either way.
